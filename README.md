@@ -50,7 +50,8 @@ tampoco se toca: Capacitor lo copia tal cual al `applicationId`.
 
 ## Fuentes de información
 
-Todo procede de **Salamanca de Transportes**:
+Los datos proceden de **Salamanca de Transportes**, de Mobility Database,
+de OpenStreetMap y del Ayuntamiento de Salamanca (cortes de tráfico):
 
 | Dato | Origen | Actualización |
 | --- | --- | --- |
@@ -58,6 +59,8 @@ Todo procede de **Salamanca de Transportes**:
 | Líneas, sentidos y paradas | `salamancadetransportes.com/informacion-de-lineas/lineas/` | `npm run data:network` |
 | Horario programado | GTFS oficial vía Mobility Database (`mdb-2823`); reserva: `public/data/gtfs.zip` | Solo, cada pocos días |
 | Calles para los paseos | OpenStreetMap vía Overpass | `npm run data:streets` |
+| Cortes de tráfico | Datos abiertos del Ayuntamiento de Salamanca (`opendata.aytosalamanca.es`) | Solo |
+| Mapa | Teselas de OpenStreetMap | En vivo |
 
 La página de líneas incrusta, por cada línea, los atributos
 `data-paradas-trayecto-{uno..cuatro}` con la **secuencia ordenada de paradas de
@@ -1199,3 +1202,50 @@ npm run android:open   # abre Android Studio
   encajando con `network.json`.
 - **Icono**: editar `public/favicon.svg` y `public/icon-mono.svg`, después
   `npm run assets:icons`.
+
+## Aviso legal
+
+SALBUS es una aplicación **no oficial**: no está afiliada ni avalada por
+Salamanca de Transportes ni por el Ayuntamiento de Salamanca. Los tiempos son
+estimaciones, sin garantía de exactitud ni disponibilidad. Las marcas de
+terceros pertenecen a sus titulares. Detalle, limitación de responsabilidad y
+puntos pendientes de verificar en [LEGAL.md](LEGAL.md).
+
+## Privacidad
+
+Sin cuentas, sin analítica y sin servidores propios: las paradas favoritas, los
+avisos y los ajustes se guardan solo en tu dispositivo, y la ubicación (opcional)
+se usa solo en el dispositivo. Las fuentes de datos de terceros sí reciben tu
+dirección IP al consultarlas. Política completa en [PRIVACY.md](PRIVACY.md).
+
+## Licencia
+
+El código es software libre bajo licencia **MIT** (ver [LICENSE](LICENSE)),
+© 2026 icscodesings. Las dependencias y los datos de terceros (OpenStreetMap,
+GTFS, etc.) tienen sus propias licencias y condiciones: ver
+[THIRD-PARTY.md](THIRD-PARTY.md).
+
+## Instalación del APK fuera de Google Play
+
+SALBUS solo se distribuye como APK en las publicaciones de GitHub:
+<https://github.com/icsdesigns/BUS-SALAMANCA/releases>. Al no estar en Google
+Play, Android pide permiso para instalarla:
+
+1. Descarga el APK de la última publicación desde tu móvil.
+2. Al abrirlo, Android avisará de que bloquea la instalación de apps de
+   orígenes desconocidos. Pulsa **Ajustes** y activa **Permitir desde esta
+   fuente** únicamente para la app desde la que lo abres (el navegador o el
+   gestor de archivos). Puedes desactivarlo después.
+3. Vuelve atrás y pulsa **Instalar**.
+4. Las actualizaciones posteriores se ofrecen dentro de la propia app; Android
+   siempre pide tu confirmación en el instalador del sistema y, en Android 8 o
+   superior, concede ese permiso por aplicación.
+
+**Qué datos usa la app:** sin cuentas ni analítica; favoritos, avisos y ajustes
+se quedan en el dispositivo. Permisos opcionales: ubicación (paradas cercanas) y
+notificaciones (aviso de próximo bus). Para consultar llegadas, mapa, horarios y
+actualizaciones se conecta a `salamancadetransportes.com`, OpenStreetMap,
+Mobility Database, el Ayuntamiento de Salamanca y GitHub, que reciben tu IP. Más
+detalle en [PRIVACY.md](PRIVACY.md).
+
+Descarga el APK solo desde el repositorio oficial indicado arriba.
