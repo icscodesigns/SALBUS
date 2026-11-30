@@ -33,7 +33,7 @@ export interface Network {
 export async function loadNetwork(url = '/data/network.json'): Promise<Network> {
   const response = await fetch(url)
   if (!response.ok) {
-    throw new Error(`No se pudo cargar la red oficial (HTTP ${response.status}).`)
+    throw new Error(`No se pudo cargar la red de líneas (HTTP ${response.status}).`)
   }
 
   const payload = (await response.json()) as NetworkPayload

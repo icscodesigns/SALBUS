@@ -596,7 +596,7 @@ async function main() {
       feedApi.formatFeedRange({ validFrom: '2026-11-28', validTo: '2026-12-12' }, today) === 'del 28 de noviembre al 12 de diciembre')
     check('texto: origen descargado',
       feedApi.describeScheduleOrigin({ kind: 'downloaded', ...nov, downloadedAt: today.getTime() - 2 * 3_600_000, lastModified: null }, today)
-        === 'Horario oficial del 15 al 30 de noviembre · actualizado hace 2 h')
+        === 'Horario publicado por el operador del 15 al 30 de noviembre · actualizado hace 2 h')
     check('texto: el incluido caducado avisa',
       /^Caducó el 31 de marzo/.test(feedApi.scheduleOriginWarning({ kind: 'bundled', ...bundledRange, downloadedAt: null, lastModified: null }, today) ?? ''))
     check('texto: en vigor no avisa',
@@ -1418,7 +1418,7 @@ async function main() {
         .test(mainSource))
     check('Trafico lleva el informe de cortes e Info solo los horarios',
       /function renderTrafico\(\)[\s\S]{0,400}renderTrafficCutsSection\(\)/.test(viewsSource)
-        && /if \(!ROUTE_PLANNER_ENABLED\) \{\s*return `\$\{header\}\$\{renderLineInfo\(\)\}`/.test(viewsSource))
+        && /if \(!ROUTE_PLANNER_ENABLED\) \{\s*return `\$\{header\}\$\{renderLegalNotice\(\)\}\$\{renderLineInfo\(\)\}`/.test(viewsSource))
     check('"Ver detalle" de los cortes lleva a la pestana Trafico',
       (await fs.readFile(path.join(projectRoot, 'src', 'traffic-view.ts'), 'utf8'))
         .includes('data-tab="trafico">Ver detalle'))

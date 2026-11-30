@@ -65,18 +65,18 @@ const ARRIVING_MAX_MINUTES = 1
  */
 export function parseStopFeed(stopId: string, body: string, observedAt: number = Date.now()): StopFeed {
   if (looksLikeChallenge(body)) {
-    return buildFeed(stopId, 'throttled', [], null, 'La fuente oficial esta pidiendo verificacion. Reintentando…')
+    return buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta pidiendo verificacion. Reintentando…')
   }
 
   let payload: unknown
   try {
     payload = JSON.parse(body)
   } catch {
-    return buildFeed(stopId, 'error', [], null, 'La fuente oficial no devolvio datos legibles.')
+    return buildFeed(stopId, 'error', [], null, 'La fuente del operador no devolvio datos legibles.')
   }
 
   if (!payload || typeof payload !== 'object') {
-    return buildFeed(stopId, 'error', [], null, 'La fuente oficial no devolvio datos legibles.')
+    return buildFeed(stopId, 'error', [], null, 'La fuente del operador no devolvio datos legibles.')
   }
 
   // La API contesta `{"error":"..."}` con un 400 cuando falta la parada.
@@ -87,7 +87,7 @@ export function parseStopFeed(stopId: string, body: string, observedAt: number =
 
   const rows = (payload as { data?: unknown }).data
   if (!Array.isArray(rows)) {
-    return buildFeed(stopId, 'error', [], null, 'La respuesta de la fuente oficial no trae llegadas.')
+    return buildFeed(stopId, 'error', [], null, 'La respuesta de la fuente del operador no trae llegadas.')
   }
 
   const arrivals: Arrival[] = []

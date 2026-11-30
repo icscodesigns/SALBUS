@@ -353,8 +353,8 @@ export function describeScheduleOrigin(origin: ScheduleOrigin, now: Date): strin
   const range = formatFeedRange(origin, now)
   if (origin.kind === 'downloaded') {
     return origin.downloadedAt !== null
-      ? `Horario oficial ${range} · actualizado ${formatAge(origin.downloadedAt, now)}`
-      : `Horario oficial ${range}`
+      ? `Horario publicado por el operador ${range} · actualizado ${formatAge(origin.downloadedAt, now)}`
+      : `Horario publicado por el operador ${range}`
   }
   return `Horario incluido en la app, ${range}`
 }
