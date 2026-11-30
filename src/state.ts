@@ -63,6 +63,7 @@ export type SettingsPanel =
   | 'experimental'
   | 'ayuda'
   | 'datos'
+  | 'legal'
   | 'registro'
 
 /** Tema de la interfaz: el del sistema, o uno fijo. */
@@ -470,6 +471,7 @@ export interface AppState {
     | { kind: 'stop-actions', stopId: string }
     | { kind: 'pick-line', stopId: string, purpose: 'tracking' | 'monitor' }
     | { kind: 'rename', stopId: string }
+    | { kind: 'legal', view: 'aviso' | 'licencias' }
     | null
 
   draft: {

@@ -8,6 +8,7 @@
  *   node tools/uicheck.mjs --stability           # comprueba que el refresco no destruye la interfaz
  *   node tools/uicheck.mjs --url http://...      # otra direccion
  *   node tools/uicheck.mjs --wait 30000          # mas margen para el arranque
+ *   node tools/uicheck.mjs --dark                # tema oscuro
  *   node tools/uicheck.mjs --maps                # enciende la pestana experimental
  */
 
@@ -236,6 +237,11 @@ async function main() {
     })()`)
     await delay(300)
 
+    if (args.includes('--dark')) {
+      await cdp.evaluate(`(() => { const app = window.__salbus; if (app) { app.state.settings.theme = 'dark'; app.render(); } return true; })()`)
+      await delay(300)
+    }
+
     const screens = [
       { tab: 'inicio', name: 'inicio' },
       { tab: 'buscar', name: 'buscar' },
@@ -245,6 +251,9 @@ async function main() {
       { tab: 'trafico', name: 'trafico' },
       { tab: 'info', name: 'info-lineas', section: 'lineas' },
       { tab: 'ajustes', name: 'ajustes' },
+      // Hoja de aviso legal: texto largo con scroll interno, debe caber en la ventana.
+      { tab: 'ajustes', name: 'legal-aviso', legal: 'aviso' },
+      { tab: 'ajustes', name: 'legal-licencias', legal: 'licencias' },
     ]
 
     if (withMaps) {
@@ -254,10 +263,22 @@ async function main() {
     }
 
     for (const screen of screens) {
+      await cdp.evaluate(`(() => { const app = window.__salbus; if (app) { app.state.sheet = null; app.render(); } return true; })()`)
       await cdp.evaluate(
         `document.querySelector('[data-action="tab"][data-tab="${screen.tab}"]')?.click(); true`,
       )
       await delay(700)
+
+      if (screen.legal) {
+        await cdp.evaluate(`(() => {
+          const app = window.__salbus;
+          if (!app) return false;
+          app.state.sheet = { kind: 'legal', view: '${screen.legal}' };
+          app.render();
+          return true;
+        })()`)
+        await delay(600)
+      }
 
       if (screen.section) {
         await cdp.evaluate(
@@ -298,6 +319,22 @@ async function main() {
       })()`)
 
       const report = JSON.parse(overflow)
+      if (screen.legal) {
+        const fit = await cdp.evaluate(`(() => {
+          const sheet = document.querySelector('.sheet-legal');
+          const body = document.querySelector('.legal-scroll');
+          if (!sheet || !body) return JSON.stringify({ missing: true });
+          const r = sheet.getBoundingClientRect();
+          return JSON.stringify({
+            top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right),
+            vh: window.innerHeight, vw: window.innerWidth,
+            scrolls: body.scrollHeight > body.clientHeight + 1,
+          });
+        })()`)
+        const box = JSON.parse(fit)
+        const inside = !box.missing && box.top >= 0 && box.bottom <= box.vh + 1 && box.left >= 0 && box.right <= box.vw + 1
+        console.log(`${inside ? 'ok  ' : 'CUT '} ${screen.name.padEnd(13)} ${fit}`)
+      }
       const status = report.docWidth <= report.vw + 1 ? 'ok  ' : 'WIDE'
       console.log(`${status} ${screen.name.padEnd(13)} vw=${report.vw} doc=${report.docWidth}`)
       for (const offender of report.offenders) {

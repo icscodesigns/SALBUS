@@ -481,7 +481,7 @@ async function bootstrap(): Promise<void> {
     // si falla, la app sigue siendo plenamente utilizable. Aqui solo se lee lo
     // que ya hay (descargado o incluido); la busqueda de uno nuevo va despues,
     // en segundo plano, para no retrasar el arranque.
-    state.bootPhase = 'Cargando el horario oficial…'
+    state.bootPhase = 'Cargando el horario del operador…'
     render()
     try {
       const best = await loadBestSchedule(state.network)
@@ -985,7 +985,7 @@ function dropStaleFavourites(): void {
 
   if (state.favourites.length !== before) {
     persistFavourites()
-    log('warn', 'paradas', 'Se eliminaron paradas guardadas que ya no existen en la red oficial.')
+    log('warn', 'paradas', 'Se eliminaron paradas guardadas que ya no existen en la red de líneas.')
   }
 }
 
@@ -1053,7 +1053,7 @@ async function openWidgetStop(): Promise<void> {
   pendingWidgetStopId = null
 
   if (!state.network.stopById.has(stopId)) {
-    showToast('Esa parada ya no existe en la red oficial', 'error')
+    showToast('Esa parada ya no existe en la red de líneas', 'error')
     return
   }
 
@@ -1624,7 +1624,7 @@ async function refreshOneStop(stopId: string): Promise<void> {
     state.lastRefreshAt = Date.now()
 
     if (feed.status === 'throttled') {
-      showToast('La fuente oficial está limitando las consultas; se muestra el último dato', 'error')
+      showToast('La fuente del operador está limitando las consultas; se muestra el último dato', 'error')
     }
   } finally {
     state.refreshing = false
@@ -1648,7 +1648,7 @@ function applyFeed(feed: StopFeed): void {
   }
 
   if (feed.status === 'throttled') {
-    log('warn', 'fuente', 'La web oficial devolvió 429; se amplía el espaciado entre consultas.')
+    log('warn', 'fuente', 'La web del operador devolvió 429; se amplía el espaciado entre consultas.')
   }
 
   evaluateTracking(feed)
@@ -2733,7 +2733,7 @@ function recordPass(monitor: MonitorJob, passAt: number, reason: 'jump' | 'gone'
     level: match.slot ? 'info' : 'warn',
     note: match.slot
       ? `Paso anotado a las ${formatMinutesClock(observedMinutes)} (${reason === 'jump' ? 'el contador saltó al siguiente autobús' : 'la línea desapareció del panel'}); programado ${match.slot}, ${deltaText}.`
-      : `Paso anotado a las ${formatMinutesClock(observedMinutes)}, pero el horario oficial no tiene ninguna salida de esta línea a menos de 15 min: se guarda aparte, sin desvío.`,
+      : `Paso anotado a las ${formatMinutesClock(observedMinutes)}, pero el horario del operador no tiene ninguna salida de esta línea a menos de 15 min: se guarda aparte, sin desvío.`,
   })
 
   log(
@@ -2745,7 +2745,7 @@ function recordPass(monitor: MonitorJob, passAt: number, reason: 'jump' | 'gone'
         )} (programado ${match.slot}, ${deltaText}).`
       : `Línea ${monitor.lineId} pasó por ${monitor.stopName} a las ${formatMinutesClock(
           observedMinutes,
-        )}; el horario oficial no recoge ninguna salida cercana.`,
+        )}; el horario del operador no recoge ninguna salida cercana.`,
   )
 
   render()
@@ -2985,6 +2985,14 @@ appRoot.addEventListener('click', (event) => {
   }
 
   void handleAction(target.dataset.action ?? '', target)
+})
+
+// Escape cierra la hoja inferior abierta (aviso legal, avisos de parada…).
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.sheet) {
+    state.sheet = null
+    render()
+  }
 })
 
 appRoot.addEventListener('input', (event) => {
@@ -3311,6 +3319,19 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
     case 'close-sheet':
       state.sheet = null
       render()
+      return
+
+    case 'open-legal':
+      state.sheet = { kind: 'legal', view: element.dataset.view === 'licencias' ? 'licencias' : 'aviso' }
+      render()
+      return
+
+    case 'legal-view':
+      if (state.sheet?.kind === 'legal') {
+        state.sheet = { kind: 'legal', view: element.dataset.view === 'licencias' ? 'licencias' : 'aviso' }
+        render()
+        document.querySelector('.legal-scroll')?.scrollTo({ top: 0 })
+      }
       return
 
     case 'stop-tracking':
@@ -3878,6 +3899,11 @@ function syncMap(): void {
     map?.remove()
     map = L.map(container, { zoomControl: false, attributionControl: true })
     L.control.zoom({ position: 'bottomleft' }).addTo(map)
+    // El prefijo por defecto de Leaflet enlaza sin target: se reescribe para que el enlace
+    // salga de la app y no la sustituya dentro del WebView.
+    map.attributionControl.setPrefix(
+      '<a href="https://leafletjs.com" target="_blank" rel="noopener noreferrer">Leaflet</a>',
+    )
     // Cada gesto sobre el mapa cambia QUE se dibuja, no solo cómo se ve: al
     // acercar los grupos se abren en las paradas que llevan dentro, y al
     // arrastrar entran unas paradas y salen otras. `moveend` cubre las dos
@@ -3888,7 +3914,8 @@ function syncMap(): void {
     })
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap',
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
     }).addTo(map)
     mapLayer = L.layerGroup().addTo(map)
     mapMeLayer = L.layerGroup().addTo(map)
@@ -5203,9 +5230,15 @@ function syncMapsMap(): void {
     mapsMap?.remove()
     mapsMap = L.map(container, { zoomControl: false, attributionControl: true })
     L.control.zoom({ position: 'bottomleft' }).addTo(mapsMap)
+    // El prefijo por defecto de Leaflet enlaza sin target: se reescribe para que el enlace
+    // salga de la app y no la sustituya dentro del WebView.
+    mapsMap.attributionControl.setPrefix(
+      '<a href="https://leafletjs.com" target="_blank" rel="noopener noreferrer">Leaflet</a>',
+    )
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap',
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
     }).addTo(mapsMap)
     mapsLayer = L.layerGroup().addTo(mapsMap)
     mapsSignature = ''

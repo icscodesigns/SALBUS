@@ -64,6 +64,7 @@ import type {
   StopFeed,
   TransitLine,
 } from './types'
+import { renderLegalNotice, renderLegalSettings, renderLegalSheet } from './legal'
 import { igGuide, isIgTab, renderInfographic } from './infographics'
 import { renderTrafficCutsNotice, renderTrafficCutsSection } from './traffic-view'
 import {
@@ -1011,7 +1012,7 @@ function renderSkipButton(tracking: TrackingJob): string {
 function renderBuscar(): string {
   const network = state.network
   if (!network) {
-    return notice('error', 'La red oficial no está disponible.')
+    return notice('error', 'La red de líneas no está disponible.')
   }
 
   return `
@@ -1748,7 +1749,7 @@ function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
 
   if (feed.status === 'error') {
     return `
-      ${notice('error', feed.message ?? 'No se pudo consultar la fuente oficial.')}
+      ${notice('error', feed.message ?? 'No se pudo consultar la fuente del operador.')}
       ${renderScheduleFallback(stopId)}
     `
   }
@@ -1757,7 +1758,7 @@ function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
   // no hay tiempos, y el horario es lo unico que se puede ofrecer.
   if (feed.status === 'throttled' && feed.arrivals.length === 0) {
     return `
-      ${notice('warn', feed.message ?? 'La fuente oficial está limitando las consultas.')}
+      ${notice('warn', feed.message ?? 'La fuente del operador está limitando las consultas.')}
       ${renderScheduleFallback(stopId)}
     `
   }
@@ -1766,7 +1767,7 @@ function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
     return emptyState(
       'clock',
       'Sin autobuses ahora',
-      feed.message ?? 'La fuente oficial no devuelve llegadas para esta parada en este momento.',
+      feed.message ?? 'La fuente del operador no devuelve llegadas para esta parada en este momento.',
     )
   }
 
@@ -2009,7 +2010,7 @@ function renderMonitor(): string {
     return `
       <div class="screen-intro">
         <h2>Puntualidad</h2>
-        <p>Compara el horario oficial con la hora real a la que pasa tu autobús.</p>
+        <p>Compara el horario del operador con la hora real a la que pasa tu autobús.</p>
       </div>
       ${renderMonitorCostNotice()}
       <section class="card"><div class="card-body">
@@ -2150,7 +2151,7 @@ function renderMonitorCard(monitor: MonitorJob): string {
             ? emptyState(
                 'clock',
                 'Sin pasos programados',
-                'El horario oficial no recoge salidas de esta línea por esta parada en la franja elegida. Los pasos que se detecten se guardarán igualmente más abajo.',
+                'El horario del operador no recoge salidas de esta línea por esta parada en la franja elegida. Los pasos que se detecten se guardarán igualmente más abajo.',
               )
             : `
           <div class="table-wrap">
@@ -2352,7 +2353,7 @@ const TOUR: TourStep[] = [
   {
     iconName: 'info',
     title: 'Info',
-    body: 'Los horarios oficiales de cada línea, por sentido y por día, con la primera salida, la última y los descansos señalados.',
+    body: 'Los horarios publicados por el operador de cada línea, por sentido y por día, con la primera salida, la última y los descansos señalados.',
   },
   {
     iconName: 'settings',
@@ -2492,18 +2493,19 @@ function renderInfo(): string {
   const header = renderTabHeader(
     'clock',
     'Horarios de las líneas',
-    'Salidas oficiales de cada línea, por sentido y por tipo de día.',
+    'Salidas publicadas por el operador de cada línea, por sentido y por tipo de día.',
   )
 
   // Sin "Cómo llegar" no hay apartados que elegir: Info son los horarios.
   if (!ROUTE_PLANNER_ENABLED) {
-    return `${header}${renderLineInfo()}`
+    return `${header}${renderLegalNotice()}${renderLineInfo()}`
   }
 
   const section = state.info.section
 
   return `
     ${header}
+    ${renderLegalNotice()}
     <div class="segmented" role="tablist" aria-label="Apartados de información">
       ${renderInfoSegment('llegar', 'Cómo llegar', 'route')}
       ${renderInfoSegment('lineas', 'Información de líneas', 'clock')}
@@ -2593,7 +2595,7 @@ function renderMapas(): string {
         ${icon('info')}
         <div>
           <strong>Función experimental</strong>
-          <span>Los tiempos de ruta son estimaciones a partir del recorrido oficial, no horarios en firme.</span>
+          <span>Los tiempos de ruta son estimaciones a partir del recorrido publicado, no horarios en firme.</span>
         </div>
       </div>
 
@@ -2653,14 +2655,14 @@ const DAY_TYPES: Array<{ dayType: ServiceDayType, label: string }> = [
 function renderLineInfo(): string {
   const network = state.network
   if (!network) {
-    return notice('error', 'La red oficial no está disponible.')
+    return notice('error', 'La red de líneas no está disponible.')
   }
 
   if (!state.schedule) {
     return notice(
       'warn',
       state.scheduleError
-        ?? 'El horario oficial no se ha podido cargar, así que no hay horarios de línea que enseñar.',
+        ?? 'El horario del operador no se ha podido cargar, así que no hay horarios de línea que enseñar.',
     )
   }
 
@@ -2747,7 +2749,7 @@ function renderDirectionSchedule(line: TransitLine, direction: LineDirection): s
         ${emptyState(
           'clock',
           'Sin horario para este sentido',
-          'El GTFS oficial no trae expediciones de este trayecto. Suele pasar con las variantes parciales, que solo circulan algunos días.',
+          'El GTFS del operador no trae expediciones de este trayecto. Suele pasar con las variantes parciales, que solo circulan algunos días.',
         )}
       </div></section>
     `
@@ -2790,7 +2792,7 @@ function renderDirectionSchedule(line: TransitLine, direction: LineDirection): s
           .join('')}
         ${renderScheduleLegend()}
         <p class="text-tiny">
-          Son las salidas de cabecera del horario oficial, no tiempos en vivo: por una parada
+          Son las salidas de cabecera del horario del operador, no tiempos en vivo: por una parada
           intermedia el autobús pasa más tarde, y el retraso real no está aquí. Para eso están los
           tiempos de Inicio y Buscar.
         </p>
@@ -3276,6 +3278,13 @@ function settingsPanels(): SettingsPanelDefinition[] {
       body: renderSettingsFacts,
     },
     {
+      id: 'legal',
+      iconName: 'shield',
+      title: 'Aviso legal y privacidad',
+      summary: () => 'App no oficial · privacidad · licencias',
+      body: renderLegalSettings,
+    },
+    {
       id: 'registro',
       iconName: 'list',
       title: 'Registro',
@@ -3302,7 +3311,7 @@ function renderAjustes(): string {
       ${settingsPanels().map(renderSettingsPanel).join('')}
     </div>
 
-    <p class="text-tiny" style="text-align:center">SALBUS ${esc(APP_VERSION)}</p>
+    <p class="text-tiny" style="text-align:center">SALBUS ${esc(APP_VERSION)} · aplicación no oficial</p>
   `
 }
 
@@ -3477,10 +3486,10 @@ function renderSettingsFacts(): string {
 
     <section class="set-sub">
       <h3 class="set-sub-title">Origen de los datos</h3>
-      <p class="set-sub-lead">Todo procede de Salamanca de Transportes</p>
+      <p class="set-sub-lead">Datos de terceros: SALBUS no es una app oficial</p>
       <div class="set-sub-body">
         <dl class="kv">
-          <dt>Llegadas en tiempo real</dt><dd>Web oficial</dd>
+          <dt>Llegadas en tiempo real</dt><dd>Web del operador</dd>
           <dt>Líneas y recorridos</dt><dd>${network?.lineCount ?? 0} líneas · ${network?.directionCount ?? 0} sentidos</dd>
           <dt>Red descargada</dt><dd>${esc(network ? new Date(network.generatedAt).toLocaleDateString('es-ES') : '—')}</dd>
         </dl>
@@ -3504,7 +3513,7 @@ function renderSettingsFacts(): string {
           <dt>Errores de red</dt><dd>${health.errorCount}</dd>
         </dl>
         <p class="text-tiny">
-          La web oficial no limita con un cronómetro sino con un cupo: admite unas 6–8 consultas
+          La web del operador no limita con un cronómetro sino con un cupo: admite unas 6–8 consultas
           seguidas y luego va reponiendo. SALBUS lleva su propia cuenta, más corta que la medida,
           para poder aprovechar esa ráfaga sin llegar al bloqueo: las primeras salen enseguida y
           después se sostiene el ritmo de una cada ${(MIN_REQUEST_SPACING_MS / 1000).toFixed(0)} s.
@@ -3531,7 +3540,7 @@ function renderScheduleFeedCard(): string {
   return `
     <section class="set-sub">
       <h3 class="set-sub-title">Horario programado</h3>
-      <p class="set-sub-lead">Se descarga solo el oficial vigente cada pocos días</p>
+      <p class="set-sub-lead">Se descarga solo el vigente cada pocos días</p>
       <div class="set-sub-body">
         ${state.schedule ? renderScheduleOrigin() : ''}
         <dl class="kv">
@@ -3539,7 +3548,7 @@ function renderScheduleFeedCard(): string {
             !origin
               ? 'no disponible'
               : origin.kind === 'downloaded'
-                ? 'Oficial descargado'
+                ? 'Descargado'
                 : 'Incluido en la app (reserva)'
           }</dd>
           ${
@@ -3562,7 +3571,7 @@ function renderScheduleFeedCard(): string {
           </button>
         </div>
         <p class="text-tiny">
-          Es el GTFS oficial de Salamanca de Transportes, replicado a diario por Mobility Database.
+          Es el GTFS que publica Salamanca de Transportes, replicado a diario por Mobility Database.
           Cada versión cubre unas dos semanas. La app busca una nueva al abrirse si la
           guardada caduca en menos de ${MIN_DAYS_LEFT} días o tiene más de ${Math.round(REFRESH_EVERY_MS / 86_400_000)} días;
           sin conexión sigue con la que tenga y, en último caso, con la incluida en la app.
@@ -3756,7 +3765,7 @@ function renderTrackingRulesCard(): string {
         <p class="text-tiny">
           Un aviso hace las dos cosas que antes estaban separadas: la notificación con los minutos
           que faltan y el recorrido parada a parada con el autobús situado en una de ellas. Para lo
-          segundo hace falta saber por qué sentido viene, y la fuente oficial nunca lo dice: cuando
+          segundo hace falta saber por qué sentido viene, y la fuente del operador nunca lo dice: cuando
           por tu parada pasa la línea en los dos sentidos, se pregunta al crear el aviso. Por el
           resto de paradas pasa uno solo y no hay nada que elegir.
         </p>
@@ -3794,10 +3803,10 @@ function renderExperimentalCard(): string {
           'toggle-maps',
         )}
         <p class="text-tiny">
-          Las rutas se calculan con el recorrido oficial de las líneas, así que los minutos son
+          Las rutas se calculan con el recorrido publicado de las líneas, así que los minutos son
           estimaciones y no horarios en firme. No consulta los tiempos de llegada en tiempo real:
           esa cola es para los seguimientos de próximo bus. El otro apartado de Info, los horarios
-          de cada línea, no depende de este interruptor: sale del horario oficial que ya viaja
+          de cada línea, no depende de este interruptor: sale del horario del operador que ya viaja
           dentro de la aplicación.
         </p>
       </div>
@@ -3861,6 +3870,16 @@ function renderSheet(): string {
   const sheet = state.sheet
   if (!sheet) {
     return ''
+  }
+
+  if (sheet.kind === 'legal') {
+    return `
+      <button class="sheet-backdrop" type="button" data-action="close-sheet" aria-label="Cerrar"></button>
+      <section class="sheet sheet-legal" role="dialog" aria-modal="true" aria-labelledby="legal-title">
+        <div class="sheet-grip"></div>
+        ${renderLegalSheet(sheet.view)}
+      </section>
+    `
   }
 
   const body =
@@ -3940,7 +3959,7 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
   if (lines.length === 0) {
     return `
       <div class="sheet-head"><h3>${esc(title)}</h3></div>
-      ${notice('warn', 'La red oficial no registra líneas para esta parada.')}
+      ${notice('warn', 'La red de líneas no registra líneas para esta parada.')}
     `
   }
 
@@ -3996,7 +4015,7 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
         purpose === 'monitor'
           ? '<span class="text-tiny">El horario programado se filtra por el sentido elegido; sin él las salidas de ida y vuelta se mezclan.</span>'
           : purpose === 'tracking'
-            ? '<span class="text-tiny">Por esta parada pasa la línea en los dos sentidos. Sirve para decirte a cuántas paradas viene el autobús: el aviso sonará igual con cualquiera de los dos, porque la fuente oficial no los distingue.</span>'
+            ? '<span class="text-tiny">Por esta parada pasa la línea en los dos sentidos. Sirve para decirte a cuántas paradas viene el autobús: el aviso sonará igual con cualquiera de los dos, porque la fuente del operador no los distingue.</span>'
             : ''
       }
     `
@@ -4062,7 +4081,7 @@ function renderRenameSheet(stopId: string): string {
       <input class="input" id="alias-input" type="text" maxlength="40" placeholder="${esc(
         stopName(stopId),
       )}" value="${esc(state.draft.alias)}" />
-      <span class="text-tiny">Déjalo vacío para usar el nombre oficial.</span>
+      <span class="text-tiny">Déjalo vacío para usar el nombre original.</span>
     </label>
     <button class="btn btn-primary btn-block" type="button" data-action="confirm-rename" data-stop="${esc(stopId)}">
       ${icon('check')} Guardar

@@ -75,7 +75,7 @@ export const IG_GUIDES: IgGuide[] = [
     label: 'Info',
     iconName: 'info',
     summary:
-      'Los horarios oficiales de cada línea, por sentido y tipo de día, con la primera y la última salida señaladas.',
+      'Los horarios publicados por el operador de cada línea, por sentido y tipo de día, con la primera y la última salida señaladas.',
     steps: ['Abre el selector de línea', 'Elige una: salen sus salidas', 'Primera y última salida, señaladas'],
   },
 ]

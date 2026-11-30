@@ -347,7 +347,7 @@ export function renderTrafficCutsSection(): string {
     <p class="text-tiny">
       Las fechas son días completos: la fuente no indica la hora de inicio ni de fin.
       Las líneas se estiman por cercanía de su trazado al corte (a menos de ${NEAR_METERS} m de la calle): no es un
-      aviso oficial de desvíos y un corte puede dejar un carril libre.
+      aviso de desvíos del Ayuntamiento y un corte puede dejar un carril libre.
     </p>
   `
 }

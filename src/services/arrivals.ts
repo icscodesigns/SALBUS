@@ -536,7 +536,7 @@ async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<St
 
     if (status === 429) {
       registerThrottle()
-      return buildFeed(stopId, 'throttled', [], null, 'La fuente oficial esta limitando las consultas. Reintentando…')
+      return buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta limitando las consultas. Reintentando…')
     }
 
     /*
@@ -548,12 +548,12 @@ async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<St
      */
     if (looksLikeChallenge(body)) {
       registerThrottle()
-      return buildFeed(stopId, 'throttled', [], null, 'La fuente oficial esta pidiendo verificacion. Reintentando…')
+      return buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta pidiendo verificacion. Reintentando…')
     }
 
     if (status === 403) {
       health.errorCount += 1
-      return buildFeed(stopId, 'error', [], null, 'La fuente oficial rechazo la consulta (403).')
+      return buildFeed(stopId, 'error', [], null, 'La fuente del operador rechazo la consulta (403).')
     }
 
     // La API devuelve 400 con `{"error":"..."}`: el mensaje lo pone el parser.
@@ -564,7 +564,7 @@ async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<St
 
     if (status !== 200) {
       health.errorCount += 1
-      return buildFeed(stopId, 'error', [], null, `La fuente oficial respondio ${status}.`)
+      return buildFeed(stopId, 'error', [], null, `La fuente del operador respondio ${status}.`)
     }
 
     registerSuccess()
@@ -572,7 +572,7 @@ async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<St
   } catch (error) {
     health.errorCount += 1
     const message = error instanceof Error ? error.message : 'Error de red desconocido.'
-    return buildFeed(stopId, 'error', [], null, `No se pudo contactar con la fuente oficial: ${message}`)
+    return buildFeed(stopId, 'error', [], null, `No se pudo contactar con la fuente del operador: ${message}`)
   }
 }
 
