@@ -1228,7 +1228,7 @@ GTFS, etc.) tienen sus propias licencias y condiciones: ver
 ## Instalación del APK fuera de Google Play
 
 SALBUS solo se distribuye como APK en las publicaciones de GitHub:
-<https://github.com/icsdesigns/BUS-SALAMANCA/releases>. Al no estar en Google
+<https://github.com/icscodesigns/SALBUS/releases>. Al no estar en Google
 Play, Android pide permiso para instalarla:
 
 1. Descarga el APK de la última publicación desde tu móvil.

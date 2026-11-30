@@ -15,7 +15,7 @@ import { esc, icon } from './ui'
 
 export type LegalView = 'aviso' | 'licencias'
 
-const REPO_URL = 'https://github.com/icsdesigns/BUS-SALAMANCA'
+const REPO_URL = 'https://github.com/icscodesigns/SALBUS'
 const ISSUES_URL = `${REPO_URL}/issues`
 const PRIVACY_URL = `${REPO_URL}/blob/main/PRIVACY.md`
 const THIRD_PARTY_URL = `${REPO_URL}/blob/main/THIRD-PARTY.md`
@@ -129,7 +129,7 @@ function renderAviso(): string {
       'Responsable y contacto',
       `<p>Responsable del tratamiento: <strong>icscodesings</strong>, autor de SALBUS. Para
        cualquier consulta o para ejercer tus derechos, abre una incidencia en
-       ${link(ISSUES_URL, 'github.com/icsdesigns/BUS-SALAMANCA/issues')}. No hay otro canal
+       ${link(ISSUES_URL, 'github.com/icscodesigns/SALBUS/issues')}. No hay otro canal
        de contacto: SALBUS no tiene cuentas ni servidores propios.</p>`,
     )}
 
@@ -207,7 +207,7 @@ function renderLicencias(): string {
     </ul>
     <p>Avisos de copyright, versiones y enlaces a los textos de cada licencia:
       ${link(THIRD_PARTY_URL, 'THIRD-PARTY.md')}.</p>
-    <p class="legal-small">Código de SALBUS: ${link(REPO_URL, 'github.com/icsdesigns/BUS-SALAMANCA')}.</p>
+    <p class="legal-small">Código de SALBUS: ${link(REPO_URL, 'github.com/icscodesigns/SALBUS')}.</p>
   `
 }
 

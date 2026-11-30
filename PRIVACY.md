@@ -13,7 +13,7 @@ El aviso legal y los descargos de responsabilidad están en [LEGAL.md](LEGAL.md)
 ## 1. Responsable
 
 - **Responsable del tratamiento y titular de la aplicación:** icscodesings.
-- **Contacto:** <https://github.com/icsdesigns/BUS-SALAMANCA/issues>
+- **Contacto:** <https://github.com/icscodesigns/SALBUS/issues>
   (no se publica ninguna dirección de correo ni postal; no pongas datos
   personales en una incidencia pública).
 
@@ -168,7 +168,7 @@ cualquier momento (sin que afecte a la licitud del tratamiento anterior).
   sobre ellos: puedes verlos, modificarlos y borrarlos desde la aplicación o
   desde los ajustes de Android, y revocar los permisos cuando quieras.
 - Si quieres consultar algo, escribe en
-  <https://github.com/icsdesigns/BUS-SALAMANCA/issues> (sin incluir datos
+  <https://github.com/icscodesigns/SALBUS/issues> (sin incluir datos
   personales).
 - Para los datos que reciben los terceros de la sección 5, dirígete a ellos.
 - Si consideras que no se han respetado tus derechos, puedes presentar una

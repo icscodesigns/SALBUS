@@ -37,7 +37,7 @@ export type { ReleaseInfo } from './release-parser'
  * habria que descargar. La APK la baja el codigo nativo, que no pasa por CORS.
  */
 
-const REPO = 'SILAB3D/BUS-SALAMANCA'
+const REPO = 'icscodesigns/SALBUS'
 const RELEASES_URL = `https://api.github.com/repos/${REPO}/releases/latest`
 /** Las ultimas publicaciones, para saber desde cuando esta pendiente la instalada. */
 const RELEASE_LIST_URL = `https://api.github.com/repos/${REPO}/releases?per_page=30`

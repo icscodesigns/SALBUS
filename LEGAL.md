@@ -5,7 +5,7 @@
 ## 1. Titular
 
 - **Titular y autor:** icscodesings.
-- **Contacto:** <https://github.com/icsdesigns/BUS-SALAMANCA/issues>
+- **Contacto:** <https://github.com/icscodesigns/SALBUS/issues>
 - **Distribución:** SALBUS se distribuye únicamente como APK a través de las
   publicaciones (*releases*) de GitHub. No está publicada en Google Play ni en
   otras tiendas de aplicaciones.
@@ -136,7 +136,7 @@ este documento no afirma ninguna licencia concreta para estos datos.
       mantener su atribución y licencia ODbL al redistribuirla.
 - [ ] **Repositorio de actualizaciones**: el código consulta las publicaciones
       del repositorio configurado en `src/services/updates.ts`; verificar que
-      coincide con el repositorio oficial del proyecto (<https://github.com/icsdesigns/BUS-SALAMANCA>).
+      coincide con el repositorio oficial del proyecto (<https://github.com/icscodesigns/SALBUS>).
 - [ ] **Datos del titular**: si en el futuro se publica en una tienda de
       aplicaciones o se hace una actividad económica, la normativa (LSSI,
       RGPD) puede exigir identificar con más detalle al titular y su contacto.
