@@ -97,6 +97,7 @@ import type { NetworkStop, StopFeed } from './types'
 import { patch } from './dom'
 import { initTrafficCuts, refreshTrafficCuts, toggleTrafficCutsPanel } from './traffic-view'
 import { isIgTab } from './infographics'
+import { initStopReorder, isReordering } from './reorder'
 import { esc, liveMinutes, readableTextColor } from './ui'
 import {
   describeArrival,
@@ -468,6 +469,14 @@ void bootstrap()
 
 async function bootstrap(): Promise<void> {
   const splashStartedAt = Date.now()
+
+  // Red de seguridad: pase lo que pase con la carga (una consulta colgada, un
+  // WebView sin fotogramas), la pantalla de carga se retira sola.
+  window.setTimeout(() => dismissSplash(), SPLASH_MS + 2_500)
+  // Al volver a tener ventana o foco se repinta: sin fotogramas previos, lo
+  // último que se dibujó puede estar desfasado.
+  window.addEventListener('focus', render)
+  window.addEventListener('pageshow', render)
 
   render()
 
@@ -2908,10 +2917,23 @@ function render(): void {
   }
 
   renderQueued = true
-  requestAnimationFrame(() => {
+  let done = false
+  const run = (): void => {
+    if (done) {
+      return
+    }
+    done = true
     renderQueued = false
     paint()
-  })
+  }
+
+  // `requestAnimationFrame` no se dispara mientras el WebView cree que la
+  // ventana no es visible (arranque, vuelta de segundo plano, pantalla de carga
+  // nativa aún cerrándose): la interfaz se quedaba como estaba hasta que un
+  // toque despertaba el ciclo de dibujo. El temporizador garantiza que se pinta
+  // aunque no haya fotogramas; el que llegue primero gana y el otro no hace nada.
+  requestAnimationFrame(run)
+  window.setTimeout(run, 80)
 }
 
 // Solo en el servidor de desarrollo: permite a tools/uicheck.mjs colocar la
@@ -2932,6 +2954,11 @@ if (import.meta.env.DEV) {
 }
 
 function paint(): void {
+  // Con una parada en el aire (reordenando) el patch pisaría su `style`: se
+  // retoma al soltar.
+  if (isReordering()) {
+    return
+  }
   // Repintado incremental: solo se tocan los nodos que han cambiado. Antes se
   // reescribía todo el HTML cada segundo, y eso cerraba cualquier desplegable
   // abierto (el elemento sobre el que el sistema lo había desplegado dejaba de
@@ -2977,6 +3004,19 @@ function applyPendingScroll(): void {
     screen.scrollTo({ top: screen.scrollTop + offset - 12, behavior: 'smooth' })
   })
 }
+
+initStopReorder(appRoot, (orderedIds) => {
+  const byId = new Map(state.favourites.map((item) => [item.stopId, item]))
+  const moved = orderedIds.flatMap((id) => byId.get(id) ?? [])
+  // La parada más cercana, si es favorita, no está en la lista arrastrable: se
+  // queda donde estaba dentro del orden guardado.
+  const listedSet = new Set(orderedIds)
+  const queue = [...moved]
+  state.favourites = state.favourites.map((item) => (listedSet.has(item.stopId) ? (queue.shift() as typeof item) : item))
+  persistFavourites()
+  refreshWidget()
+  paint()
+})
 
 appRoot.addEventListener('click', (event) => {
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]')

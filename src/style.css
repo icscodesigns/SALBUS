@@ -4567,3 +4567,78 @@ button.tour-backdrop {
     font-size: 12.5px;
   }
 }
+
+
+/* ==================================================================
+   Reordenar paradas guardadas (arrastrar por la columna del número)
+   ================================================================== */
+
+.fav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.fav-list > * {
+  flex: none;
+}
+
+/* `touch-action: none` es lo que deja al dedo arrastrar sin que la pantalla
+   se desplace; solo en esta columna, el resto de la tarjeta desplaza normal. */
+.stop-col-num.is-grip {
+  position: relative;
+  touch-action: none;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Tres rayitas bajo el número: la pista de que se puede agarrar. */
+.stop-col-num.is-grip::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 5px;
+  width: 14px;
+  height: 6px;
+  transform: translateX(-50%);
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 100% 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 50% / 100% 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 100% 1.5px no-repeat;
+  color: var(--text-3, var(--text-2));
+  opacity: 0.55;
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.stop-card.is-reorder-active {
+  transition: transform 0.18s ease;
+  will-change: transform;
+}
+
+.stop-card.is-dragging {
+  transition: none;
+  position: relative;
+  z-index: 5;
+  box-shadow: var(--shadow-2);
+  border-color: var(--brand-500);
+  cursor: grabbing;
+}
+
+body.is-reordering {
+  cursor: grabbing;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+body.is-reordering .stop-col-num.is-grip {
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stop-card.is-reorder-active {
+    transition: none;
+  }
+}

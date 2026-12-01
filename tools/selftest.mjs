@@ -2247,8 +2247,8 @@ async function main() {
     // El widget no tiene refresco propio: si una de estas tres acciones no lo
     // avisa, se queda enseñando un nombre que ya no es el de esa parada.
     const favouriteWrites = main.split('persistFavourites()').slice(1)
-    check('guardar, quitar y renombrar una parada repintan el widget',
-      favouriteWrites.filter((tail) => tail.slice(0, 140).includes('refreshWidget()')).length === 3,
+    check('guardar, quitar, renombrar y reordenar una parada repintan el widget',
+      favouriteWrites.filter((tail) => tail.slice(0, 140).includes('refreshWidget()')).length === 4,
       `${favouriteWrites.length} escrituras de favoritas`)
 
     // La cuarta escritura es la limpieza de paradas desaparecidas de la red, que

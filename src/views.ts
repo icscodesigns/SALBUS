@@ -764,7 +764,7 @@ function renderFavourites(): string {
     ${
       listed.length === 0
         ? '<p class="text-tiny">Tu única parada guardada es la más cercana, justo encima.</p>'
-        : listed.map((favourite) => renderStopCard(favourite.stopId)).join('')
+        : `<div class="fav-list">${listed.map((favourite) => renderStopCard(favourite.stopId, undefined, listed.length > 1)).join('')}</div>`
     }
   `
 }
@@ -1578,7 +1578,7 @@ function renderStopDialog(): string {
  * Las opciones están siempre a la vista: Avisos, Actualizar y, según esté
  * guardada o no, Cambiar nombre y Quitar, o Guardar parada.
  */
-function renderStopCard(stopId: string, nearest?: NearbyStop): string {
+function renderStopCard(stopId: string, nearest?: NearbyStop, reorderable = false): string {
   const feed = feedOf(stopId)
   const saved = isFavourite(stopId)
   const expanded = state.expandedStopId === stopId
@@ -1590,9 +1590,9 @@ function renderStopCard(stopId: string, nearest?: NearbyStop): string {
   const stop = esc(stopId)
 
   return `
-    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}" data-key="stop-${stop}">
+    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}" data-key="stop-${stop}"${reorderable ? ` data-reorder="${stop}"` : ''}>
       <div class="stop-cols">
-        <button class="stop-col stop-col-num" type="button" data-action="expand-stop" data-stop="${stop}" tabindex="-1" aria-hidden="true"><span class="stop-code">${stop}</span></button>
+        <button class="stop-col stop-col-num${reorderable ? ' is-grip' : ''}" type="button" data-action="expand-stop" data-stop="${stop}" tabindex="-1" aria-hidden="true"${reorderable ? ' title="Arrastra para reordenar"' : ''}><span class="stop-code">${stop}</span></button>
         <button
           class="stop-open stop-col stop-col-name"
           type="button"
