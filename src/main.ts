@@ -107,7 +107,7 @@ import { patch } from './dom'
 import { initTrafficCuts, refreshTrafficCuts, toggleTrafficCutsPanel } from './traffic-view'
 import { isIgTab } from './infographics'
 import { initStopReorder, isReordering } from './reorder'
-import { esc, liveMinutes, readableTextColor } from './ui'
+import { esc, infoChips, liveMinutes, readableTextColor } from './ui'
 import {
   describeArrival,
   describeStopsAway,
@@ -4508,12 +4508,19 @@ function buildBusIcon(vehicle: VehiclePosition): L.DivIcon {
 
 function buildBusPopup(vehicle: VehiclePosition): string {
   const name = knownOperatorLineName(vehicle.lineId) ?? vehicle.lineName
-  const speed = vehicle.speedKmh === null ? '' : vehicle.speedKmh > 0 ? `${vehicle.speedKmh} km/h` : 'Parado'
+  const kmh = vehicle.speedKmh
+  // Misma pastilla que en las tarjetas de llegada.
+  const speed = kmh === null
+    ? ''
+    : infoChips([kmh > 0
+      ? { icon: 'gauge', text: `${kmh} km/h`, label: `Circula a ${kmh} km/h` }
+      : { icon: 'gauge', text: 'Parado', label: 'Autobús parado' }])
 
   return `
     <div class="map-popup-body">
       <strong class="map-popup-name">${esc(`Línea ${vehicle.lineId}${name ? ` — ${name}` : ''}`)}</strong>
-      <span class="map-popup-code">${esc(`Autobús #${vehicle.vehicleId}`)}${speed ? ` · ${esc(speed)}` : ''}</span>
+      <span class="map-popup-code">${esc(`Autobús #${vehicle.vehicleId}`)}</span>
+      ${speed}
     </div>
   `
 }

@@ -1,5 +1,5 @@
 import { getClientHealth, MIN_REQUEST_SPACING_MS } from './services/arrivals'
-import { describeArrivalDetail } from './services/arrival-parser'
+import { describeArrivalDetail, type ArrivalDetailKind } from './services/arrival-parser'
 import {
   nearestStops,
   type BusLeg,
@@ -77,6 +77,7 @@ import {
   formatClock,
   formatLongDate,
   icon,
+  infoChips,
   lineChip,
   liveMinutes,
   notice,
@@ -1878,24 +1879,27 @@ function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): 
   const meta = showStop
     ? `${stopName(stopId)} · ${arrival.estimatedClock}`
     : `${describeArrival(stopId, arrival.lineId)} · ${arrival.estimatedClock}`
+  const extra = renderArrivalExtra(arrival)
 
+  // Los chips van en su propia fila, bajo el texto Y bajo la cifra: en la
+  // columna del texto solo cabia uno por renglon en un movil estrecho.
   return `
-    <article class="arrival${arrivalTone(arrival)}">
+    <article class="arrival${arrivalTone(arrival)}${extra ? ' has-extra' : ''}">
       ${lineChip(arrival.lineId, lineColor(arrival.lineId))}
       <div class="arrival-copy">
         <p class="arrival-dest">${esc(
           showStop ? describeArrival(stopId, arrival.lineId) : lineOf(arrival.lineId)?.title ?? `Línea ${arrival.lineId}`,
         )}</p>
         <p class="arrival-meta">${esc(meta)}</p>
-        ${renderArrivalExtra(arrival)}
       </div>
       <div class="arrival-eta">${renderEta(arrival)}</div>
+      ${extra}
     </article>
   `
 }
 
 /**
- * Linea secundaria de "Funciones avanzadas": retraso, hora programada,
+ * Chips de "Funciones avanzadas": retraso, hora programada,
  * distancia y velocidad del autobus. Sin el ajuste, o sin ningun dato extra
  * (llegadas del servicio nativo o del horario), no pinta nada.
  */
@@ -1909,24 +1913,19 @@ function renderArrivalExtra(arrival: Arrival): string {
     return ''
   }
 
-  const pieces: Array<{ text: string, className: string }> = []
-  if (detail.delay) {
-    pieces.push({ text: detail.delay, className: `arrival-delay${detail.late ? ' is-late' : ''}` })
-  }
-  for (const part of detail.rest) {
-    pieces.push({ text: part, className: '' })
-  }
+  // Una pastilla por dato; si la fila no cabe, parte entre pastillas, nunca
+  // dentro de una.
+  return infoChips(
+    detail.map((chip) => ({ ...chip, icon: ARRIVAL_CHIP_ICONS[chip.kind] })),
+    'arrival-extra',
+  )
+}
 
-  // El separador va DENTRO de la pieza anterior y sin partir: si el renglon no
-  // da para mas, se corta despues del punto y el siguiente no empieza con "·".
-  const html = pieces
-    .map((piece, index) => {
-      const sep = index < pieces.length - 1 ? '<span class="arrival-extra-sep" aria-hidden="true"> ·</span>' : ''
-      return `<span class="arrival-extra-part"><span${piece.className ? ` class="${piece.className}"` : ''}>${esc(piece.text)}</span>${sep}</span>`
-    })
-    .join(' ')
-
-  return `<p class="arrival-extra">${html}</p>`
+const ARRIVAL_CHIP_ICONS: Record<ArrivalDetailKind, string> = {
+  delay: 'clock',
+  aimed: 'timetable',
+  distance: 'pin',
+  speed: 'gauge',
 }
 
 /* ================================================================== *

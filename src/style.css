@@ -807,29 +807,74 @@ button.card-head {
   color: var(--text-2);
 }
 
-/* Funciones avanzadas: retraso, hora programada, distancia y velocidad. Linea
-   secundaria pequena que PARTE en vez de recortar: en un movil estrecho las
-   cuatro piezas no caben en un renglon y cortarlas escondia justo la ultima. */
-.arrival-extra {
-  margin-top: 2px;
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+/* Funciones avanzadas: retraso, hora programada, distancia y velocidad en
+   pastillas pequenas con icono, una por dato. La fila PARTE entre pastillas en
+   vez de recortar: en un movil estrecho las cuatro no caben en un renglon. */
+.info-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
 }
 
-.arrival-extra > span {
+/* Con chips, la tarjeta pasa a rejilla: distintivo, texto y cifra en la primera
+   fila (centrados como siempre) y los chips debajo, desde la columna del texto
+   hasta el borde derecho. */
+.arrival.has-extra {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 12px;
+  row-gap: 0;
+}
+
+.arrival.has-extra > .arrival-extra {
+  grid-column: 2 / -1;
+  margin-top: 7px;
+}
+
+/* El fondo es la superficie de la app medio transparente y el borde, el texto
+   terciario muy suave: asi la pastilla se lee igual sobre la tarjeta gris, la
+   verde de "llegando" y la naranja de "pronto", en claro y en oscuro. Los tonos
+   de estado mezclan su color con la superficie (y su texto con el texto
+   principal) para no fundirse con una tarjeta del mismo color. */
+.info-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px 2px 6px;
+  border-radius: var(--r-full);
+  border: 1px solid color-mix(in srgb, var(--text-3) 24%, transparent);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.arrival-delay {
-  font-weight: 600;
-  color: var(--text-2);
+.info-chip svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  stroke-width: 2.1;
 }
 
-.arrival-delay.is-late {
-  color: var(--warn);
+.info-chip.is-late {
+  color: color-mix(in srgb, var(--warn) 82%, var(--text));
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+  font-weight: 700;
+}
+
+.info-chip.is-ok {
+  color: color-mix(in srgb, var(--ok) 80%, var(--text));
+  background: color-mix(in srgb, var(--ok) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
 }
 
 .arrival-eta {

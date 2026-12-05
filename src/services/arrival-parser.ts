@@ -306,50 +306,75 @@ export function speedToKmh(value: string | number | undefined): number | null {
   return kmh > MAX_SPEED_KMH ? null : kmh
 }
 
+/** Tipo de dato de un chip de "Funciones avanzadas". */
+export type ArrivalDetailKind = 'delay' | 'aimed' | 'distance' | 'speed'
+
 /**
- * Linea secundaria de una llegada para "Funciones avanzadas":
- * "+34 min de retraso · prog. 17:27 · a 6,3 km · 25 km/h".
+ * Chip de "Funciones avanzadas": `text` es lo que se ve ("+34 min"), `label`
+ * la frase completa para lectores de pantalla ("34 minutos de retraso") y
+ * `tone` el color: `late` (3 min o mas de retraso), `ok` (en hora) o neutro.
+ */
+export interface ArrivalDetailChip {
+  kind: ArrivalDetailKind
+  text: string
+  label: string
+  tone: 'neutral' | 'ok' | 'late'
+}
+
+/**
+ * Datos extra de una llegada para "Funciones avanzadas", un chip por dato y en
+ * este orden: retraso, hora programada, distancia y velocidad.
  *
  * Devuelve `null` si la llegada no trae ningun dato extra (por ejemplo, las que
  * construye el servicio nativo o el horario): entonces no se pinta nada.
- * `late` marca un retraso de 3 minutos o mas, que se ensena en color de aviso.
  */
 export function describeArrivalDetail(
   arrival: Pick<Arrival, 'delayMinutes' | 'aimedClock' | 'distanceMeters' | 'speedKmh'>,
-): { delay: string | null, rest: string[], late: boolean } | null {
-  let delay: string | null = null
-  const rest: string[] = []
+): ArrivalDetailChip[] | null {
+  const chips: ArrivalDetailChip[] = []
   const minutes = arrival.delayMinutes
 
   if (typeof minutes === 'number' && Number.isFinite(minutes)) {
+    const whole = Math.round(Math.abs(minutes))
+    const unit = whole === 1 ? 'minuto' : 'minutos'
     if (Math.abs(minutes) < 1) {
-      delay = 'en hora'
+      chips.push({ kind: 'delay', text: 'En hora', label: 'Va en hora', tone: 'ok' })
     } else if (minutes > 0) {
-      delay = `+${Math.round(minutes)} min de retraso`
+      chips.push({
+        kind: 'delay',
+        text: `+${whole} min`,
+        label: `${whole} ${unit} de retraso`,
+        tone: minutes >= 3 ? 'late' : 'neutral',
+      })
     } else {
-      delay = `adelantado ${Math.round(-minutes)} min`
+      // Signo menos tipografico (U+2212): el guion corto parece un guion.
+      chips.push({ kind: 'delay', text: `−${whole} min`, label: `${whole} ${unit} adelantado`, tone: 'neutral' })
     }
   }
 
   if (typeof arrival.aimedClock === 'string' && /^\d{2}:\d{2}$/.test(arrival.aimedClock)) {
-    rest.push(`prog. ${arrival.aimedClock}`)
+    chips.push({
+      kind: 'aimed',
+      text: `Prog. ${arrival.aimedClock}`,
+      label: `Hora programada ${arrival.aimedClock}`,
+      tone: 'neutral',
+    })
   }
 
   const distance = formatDistance(arrival.distanceMeters)
   if (distance) {
-    rest.push(`a ${distance}`)
+    chips.push({ kind: 'distance', text: distance, label: `A ${distance} de la parada`, tone: 'neutral' })
   }
 
   const speed = arrival.speedKmh
   if (typeof speed === 'number' && Number.isFinite(speed) && speed >= 0) {
-    rest.push(speed > 0 ? `${Math.round(speed)} km/h` : 'parado')
+    const kmh = Math.round(speed)
+    chips.push(kmh > 0
+      ? { kind: 'speed', text: `${kmh} km/h`, label: `Circula a ${kmh} km/h`, tone: 'neutral' }
+      : { kind: 'speed', text: 'Parado', label: 'Autobús parado', tone: 'neutral' })
   }
 
-  if (delay === null && rest.length === 0) {
-    return null
-  }
-
-  return { delay, rest, late: typeof minutes === 'number' && minutes >= 3 }
+  return chips.length > 0 ? chips : null
 }
 
 /** 640 -> "640 m"; 6341 -> "6,3 km"; 12000 -> "12 km". `null` si no vale. */

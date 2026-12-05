@@ -64,7 +64,11 @@ const ICONS: Record<string, string> = {
   download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
   list: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>',
   shield: '<path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.2 7.5 9.5 4.3-1.3 7.5-5 7.5-9.5V6z"/><path d="m9 12 2 2 4-4"/>',
-  swap: '<path d="M7 4v16"/><path d="m4 7 3-3 3 3"/><path d="M17 20V4"/><path d="m14 17 3 3 3-3"/>',
+swap: '<path d="M7 4v16"/><path d="m4 7 3-3 3 3"/><path d="M17 20V4"/><path d="m14 17 3 3 3-3"/>',
+  /** Calendario: hora programada de una llegada. */
+  timetable: '<rect x="4" y="5" width="16" height="15" rx="2.5"/><path d="M4 10h16M8.5 3v4M15.5 3v4"/>',
+  /** Velocimetro: velocidad del autobus. */
+  gauge: '<path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="m12 14 3.5-4.5"/><circle cx="12" cy="14.5" r="1.2"/>',
 }
 
 export function icon(name: keyof typeof ICONS | string, extraClass = ''): string {
@@ -74,6 +78,42 @@ export function icon(name: keyof typeof ICONS | string, extraClass = ''): string
   return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${
     extraClass ? ` class="${esc(extraClass)}"` : ''
   }>${body}</svg>`
+}
+
+/* ------------------------------------------------------------------ *
+ * Chips de datos (Funciones avanzadas)                                 *
+ * ------------------------------------------------------------------ */
+
+export interface InfoChip {
+  /** Icono de `ICONS`. */
+  icon: string
+  /** Texto corto visible: "+34 min". */
+  text: string
+  /** Frase completa para lectores de pantalla y tooltip: "34 minutos de retraso". */
+  label: string
+  tone?: 'neutral' | 'ok' | 'late'
+}
+
+/**
+ * Fila de pastillas pequenas con icono. El texto corto va oculto para los
+ * lectores de pantalla y en su lugar se lee la frase completa. Sin chips no
+ * pinta nada.
+ */
+export function infoChips(chips: InfoChip[], extraClass = ''): string {
+  if (chips.length === 0) {
+    return ''
+  }
+
+  const items = chips
+    .map((chip) => {
+      const tone = chip.tone === 'late' ? ' is-late' : chip.tone === 'ok' ? ' is-ok' : ''
+      return `<li class="info-chip${tone}" title="${esc(chip.label)}">${icon(chip.icon)}<span aria-hidden="true">${esc(
+        chip.text,
+      )}</span><span class="sr-only">${esc(chip.label)}</span></li>`
+    })
+    .join('')
+
+  return `<ul class="info-chips${extraClass ? ` ${esc(extraClass)}` : ''}" role="list">${items}</ul>`
 }
 
 /* ------------------------------------------------------------------ *

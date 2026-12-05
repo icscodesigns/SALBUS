@@ -3363,17 +3363,22 @@ async function main() {
       bareArrival && ['distanceMeters', 'delayMinutes', 'aimedClock', 'speedKmh', 'vehicleId', 'bearing', 'lat', 'lon']
         .every((field) => !(field in bareArrival)))
 
-    // Texto de la línea secundaria.
+    // Chips de "Funciones avanzadas".
     const detail = parser.describeArrivalDetail({ delayMinutes: 34, aimedClock: '17:27', distanceMeters: 6341, speedKmh: 25 })
-    check('detalle: "+34 min de retraso · prog. 17:27 · a 6,3 km · 25 km/h"',
-      detail?.delay === '+34 min de retraso' && detail.late === true
-        && detail.rest.join(' · ') === 'prog. 17:27 · a 6,3 km · 25 km/h')
-    check('detalle: en hora, adelantado y parado',
-      parser.describeArrivalDetail({ delayMinutes: 0 })?.delay === 'en hora'
-        && parser.describeArrivalDetail({ delayMinutes: -3 })?.delay === 'adelantado 3 min'
-        && parser.describeArrivalDetail({ delayMinutes: -3 })?.late === false
-        && parser.describeArrivalDetail({ speedKmh: 0 })?.rest[0] === 'parado'
-        && parser.describeArrivalDetail({ delayMinutes: 2 })?.late === false)
+    check('detalle: cuatro chips "+34 min", "Prog. 17:27", "6,3 km", "25 km/h"',
+      detail?.map((chip) => chip.text).join('|') === '+34 min|Prog. 17:27|6,3 km|25 km/h'
+        && detail.map((chip) => chip.kind).join('|') === 'delay|aimed|distance|speed'
+        && detail[0].tone === 'late' && detail[0].label === '34 minutos de retraso'
+        && detail.slice(1).every((chip) => chip.tone === 'neutral' && chip.label.length > chip.text.length - 1),
+      JSON.stringify(detail))
+    const chipOf = (arrival) => parser.describeArrivalDetail(arrival)?.[0]
+    check('detalle: en hora, adelantado, poco retraso y parado',
+      chipOf({ delayMinutes: 0 })?.text === 'En hora' && chipOf({ delayMinutes: 0 })?.tone === 'ok'
+        && chipOf({ delayMinutes: -3 })?.text === '\u22123 min' && chipOf({ delayMinutes: -3 })?.label === '3 minutos adelantado'
+        && chipOf({ delayMinutes: -3 })?.tone === 'neutral'
+        && chipOf({ delayMinutes: 2 })?.tone === 'neutral' && chipOf({ delayMinutes: 1 })?.label === '1 minuto de retraso'
+        && chipOf({ speedKmh: 0 })?.text === 'Parado' && chipOf({ speedKmh: 0 })?.label === 'Autobús parado'
+        && chipOf({ distanceMeters: 180 })?.text === '180 m')
     check('detalle: sin datos no pinta nada', parser.describeArrivalDetail({}) === null)
 
     // Posiciones, catálogo de líneas y recorrido oficial.
