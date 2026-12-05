@@ -67,6 +67,25 @@ export interface Arrival {
   estimatedClock: string
   /** Momento en que se obtuvo el dato, para poder envejecerlo en pantalla. */
   observedAt: number
+
+  /*
+   * Detalle extra de la fuente oficial (`/api/siri/arrivals`). Todo opcional:
+   * las llegadas que construye el servicio nativo o el horario no lo traen, y
+   * solo se ensena con el ajuste "Funciones avanzadas" encendido.
+   */
+  /** Distancia del autobus a la parada, en metros. */
+  distanceMeters?: number
+  /** Retraso sobre el horario en minutos; negativo = adelantado. */
+  delayMinutes?: number
+  /** Hora de paso programada (HH:MM, hora de Salamanca). */
+  aimedClock?: string
+  /** Velocidad del autobus en km/h (0 = parado). */
+  speedKmh?: number
+  vehicleId?: string
+  /** Rumbo del autobus en grados (0 = norte). */
+  bearing?: number
+  lat?: number
+  lon?: number
 }
 
 export type StopFeedStatus =
@@ -87,6 +106,12 @@ export interface StopFeed {
   fetchedAt: number
   /** Mensaje corto orientado a la persona usuaria cuando el estado no es 'ok'. */
   message: string | null
+  /**
+   * Por que un feed 'throttled' ensena un dato antiguo: la fuente limito el
+   * ritmo ('rate') o hubo un corte momentaneo de red ('network'). Sin valor se
+   * entiende 'rate'.
+   */
+  staleCause?: 'rate' | 'network'
 }
 
 /* ------------------------------------------------------------------ *

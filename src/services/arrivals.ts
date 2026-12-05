@@ -122,6 +122,23 @@ const BACKOFF_MAX_MS = 60_000
 /** Cuantos aciertos seguidos hacen falta para volver al espaciado normal. */
 const RECOVERY_STREAK = 5
 
+/** Espera antes del UNICO reintento ante un fallo transitorio (red, timeout, 5xx). */
+const TRANSIENT_RETRY_DELAY_MS = 1_500
+
+/** Respuestas HTTP que se tratan como fallo transitorio y se reintentan una vez. */
+const TRANSIENT_HTTP_STATUS = new Set([500, 502, 503, 504])
+
+/** Tiempo maximo de una peticion por el proxy del navegador (el nativo ya lleva el suyo). */
+const HTTP_TIMEOUT_MS = 12_000
+
+/**
+ * Hasta que antiguedad se conserva el ultimo dato bueno ante un corte de red.
+ *
+ * Pasados tres minutos unas llegadas ya no sirven ni como referencia: es mejor
+ * decir "Sin conexion" que ensenar minutos que llevan mucho tiempo caducados.
+ */
+const STALE_ON_ERROR_MAX_AGE_MS = 180_000
+
 /** Antiguedad por defecto que se considera aceptable para reutilizar cache. */
 export const DEFAULT_MAX_AGE_MS = 20_000
 
@@ -170,6 +187,13 @@ export interface ClientHealth {
 }
 
 const cache = new Map<string, StopFeed>()
+
+/**
+ * Feeds 'error' que son un fallo TRANSITORIO (red, timeout, 5xx). Se marcan
+ * aparte, sin tocar el tipo del feed, para que `fetchStopArrivals` pueda
+ * distinguirlos de un 400 (parada inexistente) o un 403, que no se conservan.
+ */
+const transientErrors = new WeakSet<StopFeed>()
 const inFlight = new Map<string, Promise<StopFeed>>()
 
 const queue: QueueTask[] = []
@@ -251,7 +275,30 @@ export async function fetchStopArrivals(stopId: string, options: FetchOptions = 
         const preserved: StopFeed = {
           ...cached,
           status: 'throttled',
+          staleCause: 'rate',
           message: feed.message,
+        }
+        cache.set(stopId, preserved)
+        return preserved
+      }
+
+      // Lo mismo con un corte momentaneo (red, timeout, 5xx) ya reintentado: si
+      // hay un dato bueno de hace poco se ensena marcado como desactualizado en
+      // vez de dejar la parada en "Sin conexion". Un 400 o un 403 NO entran
+      // aqui: no son un corte, y conservar cache ocultaria el problema real.
+      if (
+        feed.status === 'error' &&
+        transientErrors.has(feed) &&
+        cached &&
+        cached.arrivals.length > 0 &&
+        (cached.status === 'ok' || cached.status === 'throttled') &&
+        Date.now() - cached.fetchedAt < STALE_ON_ERROR_MAX_AGE_MS
+      ) {
+        const preserved: StopFeed = {
+          ...cached,
+          status: 'throttled',
+          staleCause: 'network',
+          message: 'Sin conexion momentanea con la fuente; se muestra el ultimo dato.',
         }
         cache.set(stopId, preserved)
         return preserved
@@ -531,12 +578,59 @@ function registerSuccess(): void {
 async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<StopFeed> {
   health.requestCount += 1
 
+  let attempt = await attemptStopFeed(stopId, signal)
+
+  /*
+   * UN reintento ante un fallo transitorio (excepcion de red, timeout o 5xx sin
+   * muro de Cloudflare). Se hace DENTRO de la misma tarea de la cola, que ya
+   * ocupa su hueco en vuelo, asi que no puede abrir mas peticiones simultaneas
+   * que el tope; y gasta una ficha mas del cubo para que el reintento cuente en
+   * el cupo. No se reintenta si el llamante cancelo, si la fuente acaba de
+   * limitar el ritmo (hay penalizacion en curso) ni ante 429/403/400/muro.
+   */
+  if (attempt.transient && !signal?.aborted) {
+    await delay(TRANSIENT_RETRY_DELAY_MS)
+
+    // Si el cubo esta vacio, el reintento espera a que vuelva UNA ficha (como
+    // mucho un intervalo de reposicion) en vez de salir igualmente y perder la
+    // deuda en el `Math.max(0, ...)`: con la fuente dando 5xx a todo, reintentar
+    // sin ficha duplicaba el ritmo real de peticiones.
+    const tokenWaitMs = waitForToken(0)
+    if (tokenWaitMs > 0 && !signal?.aborted) {
+      await delay(tokenWaitMs)
+    }
+
+    if (!signal?.aborted && Date.now() >= penaltyUntil) {
+      refillTokens()
+      tokens = Math.max(0, tokens - 1)
+      lastRequestAt = Date.now()
+      health.lastRequestAt = lastRequestAt
+      health.requestCount += 1
+      attempt = await attemptStopFeed(stopId, signal)
+    }
+  }
+
+  if (attempt.transient && attempt.feed.status === 'error') {
+    transientErrors.add(attempt.feed)
+  }
+
+  return attempt.feed
+}
+
+/** Un intento de peticion. `transient` indica que merece la pena reintentar. */
+async function attemptStopFeed(
+  stopId: string,
+  signal?: AbortSignal,
+): Promise<{ feed: StopFeed, transient: boolean }> {
   try {
     const { status, body } = await httpGet(stopId, signal)
 
     if (status === 429) {
       registerThrottle()
-      return buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta limitando las consultas. Reintentando…')
+      return {
+        feed: buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta limitando las consultas. Reintentando…'),
+        transient: false,
+      }
     }
 
     /*
@@ -548,31 +642,46 @@ async function requestStopFeed(stopId: string, signal?: AbortSignal): Promise<St
      */
     if (looksLikeChallenge(body)) {
       registerThrottle()
-      return buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta pidiendo verificacion. Reintentando…')
+      return {
+        feed: buildFeed(stopId, 'throttled', [], null, 'La fuente del operador esta pidiendo verificacion. Reintentando…'),
+        transient: false,
+      }
     }
 
     if (status === 403) {
       health.errorCount += 1
-      return buildFeed(stopId, 'error', [], null, 'La fuente del operador rechazo la consulta (403).')
+      return {
+        feed: buildFeed(stopId, 'error', [], null, 'La fuente del operador rechazo la consulta (403).'),
+        transient: false,
+      }
     }
 
     // La API devuelve 400 con `{"error":"..."}`: el mensaje lo pone el parser.
     if (status === 400) {
       health.errorCount += 1
-      return parseStopFeed(stopId, body)
+      return { feed: parseStopFeed(stopId, body), transient: false }
     }
 
     if (status !== 200) {
       health.errorCount += 1
-      return buildFeed(stopId, 'error', [], null, `La fuente del operador respondio ${status}.`)
+      return {
+        feed: buildFeed(stopId, 'error', [], null, `La fuente del operador respondio ${status}.`),
+        // Solo los 5xx habituales de un servidor tropezando; un 404 o un 3xx no
+        // se arreglan repitiendo la peticion.
+        transient: TRANSIENT_HTTP_STATUS.has(status),
+      }
     }
 
     registerSuccess()
-    return parseStopFeed(stopId, body)
+    return { feed: parseStopFeed(stopId, body), transient: false }
   } catch (error) {
     health.errorCount += 1
     const message = error instanceof Error ? error.message : 'Error de red desconocido.'
-    return buildFeed(stopId, 'error', [], null, `No se pudo contactar con la fuente del operador: ${message}`)
+    return {
+      feed: buildFeed(stopId, 'error', [], null, `No se pudo contactar con la fuente del operador: ${message}`),
+      // Si quien llamo cancelo no es un fallo de red, y no se reintenta.
+      transient: !signal?.aborted,
+    }
   }
 }
 
@@ -605,7 +714,40 @@ async function httpGet(stopId: string, signal?: AbortSignal): Promise<{ status: 
     }
   }
 
-  const response = await fetch(`${PROXY_BASE_URL}?stop=${encodeURIComponent(stopId)}`, { signal })
-  return { status: response.status, body: await response.text() }
+  /*
+   * Timeout propio combinado con la senal del llamante. Se hace a mano porque
+   * `AbortSignal.any` no existe en todos los WebView que usa la app. El temporizador
+   * cubre tambien la lectura del cuerpo: una respuesta que se queda a medias
+   * colgaria la tarea (y su hueco en la cola) igual que una que no llega.
+   */
+  const controller = new AbortController()
+  let timedOut = false
+  const onCallerAbort = (): void => controller.abort()
+
+  if (signal?.aborted) {
+    controller.abort()
+  } else {
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, HTTP_TIMEOUT_MS)
+
+  try {
+    const response = await fetch(`${PROXY_BASE_URL}?stop=${encodeURIComponent(stopId)}`, {
+      signal: controller.signal,
+    })
+    return { status: response.status, body: await response.text() }
+  } catch (error) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error('tiempo de espera agotado')
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onCallerAbort)
+  }
 }
 

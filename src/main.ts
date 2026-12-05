@@ -13,7 +13,7 @@ import {
   getClientHealth,
 } from './services/arrivals'
 import { AT_STOP_MINUTES, ROUTE_WINDOW_STOPS } from './services/bus-position'
-import { loadNetwork } from './services/network'
+import { loadNetwork, type Network } from './services/network'
 import { checkForUpdate, isNativeAndroid, readInstalledVersion, Updater } from './services/updates'
 import { ARM_MINUTES, matchSlot, MISSING_STREAK, observe } from './services/punctuality'
 import {
@@ -34,6 +34,15 @@ import {
   sweepOrphanLayers,
   type WantedLayer,
 } from './services/map-layers'
+import {
+  cachedOfficialRoute,
+  fetchOfficialRoute,
+  fetchOperatorLines,
+  fetchVehiclePositions,
+  knownOperatorLineName,
+  POSITIONS_MIN_INTERVAL_MS,
+  type VehiclePosition,
+} from './services/operator-live'
 import { checkForNewFeed, loadBestSchedule } from './services/gtfs-feed'
 import { onWidgetStopTap, syncWidgetStops, takeWidgetStop } from './services/widget'
 import {
@@ -364,6 +373,9 @@ const MAX_BACKGROUND_MONITORS = 6
 
 const root = document.querySelector<HTMLDivElement>('#app')
 if (!root) {
+  // Sin contenedor no hay nada que pintar: al menos que la pantalla de carga no
+  // se quede tapando la ventana para siempre.
+  dismissSplash()
   throw new Error('No se encontró el contenedor #app.')
 }
 
@@ -465,7 +477,88 @@ let mapItemsScope = ''
  */
 const SPLASH_MS = 1_000
 
+/**
+ * Si pasado este tiempo la app sigue sin estar lista, se dice en pantalla en
+ * lugar de dejar un esqueleto eterno. La red de lineas viaja dentro de la app y
+ * tarda decimas de segundo: veinte son, sin duda, que algo ha fallado.
+ */
+const BOOT_WATCHDOG_MS = 20_000
+
+/**
+ * Tope de la espera por el horario en segundo plano. Si se agota, la app sigue
+ * sin horario (con su aviso) en vez de quedarse para siempre en "cargando"; si
+ * el horario llega despues, se adopta igualmente.
+ */
+const SCHEDULE_LOAD_TIMEOUT_MS = 45_000
+
+/** Errores globales que se anotan por sesion: un fallo repetido no puede llenar el registro. */
+const MAX_GLOBAL_ERRORS_LOGGED = 30
+let globalErrorsLogged = 0
+
+/**
+ * La carga del horario en segundo plano.
+ *
+ * Es una promesa que NUNCA rechaza y que vale desde el principio: quien necesite
+ * saber si el horario ya esta decidido (`refreshScheduleFeed`, que compara con el
+ * origen del horario en uso) espera a esta, sin mas.
+ */
+let scheduleLoad: Promise<void> = Promise.resolve()
+
+installGlobalErrorHandlers()
+
 void bootstrap()
+
+/**
+ * Red de seguridad global.
+ *
+ * Una excepcion suelta o una promesa rechazada sin atender no deben morir
+ * calladas: en un movil no hay consola, y lo unico que se ve es una app que "no
+ * va". Se anotan en el registro (Ajustes) y, si la app aun no habia terminado de
+ * arrancar, se retira la pantalla de carga y se enseña el error con su boton de
+ * reintentar.
+ */
+function installGlobalErrorHandlers(): void {
+  window.addEventListener('error', (event) => {
+    reportGlobalError('error', event.error ?? event.message)
+  })
+
+  window.addEventListener('unhandledrejection', (event) => {
+    reportGlobalError('promesa', event.reason)
+  })
+}
+
+function reportGlobalError(scope: string, error: unknown): void {
+  const message = errorMessage(error)
+
+  // Aviso benigno del navegador cuando el diseño cambia a mitad de un fotograma:
+  // no es un fallo de la app y no hay nada que hacer con el.
+  if (/ResizeObserver loop/i.test(message)) {
+    return
+  }
+
+  if (globalErrorsLogged < MAX_GLOBAL_ERRORS_LOGGED) {
+    globalErrorsLogged += 1
+    try {
+      log('error', scope, message)
+    } catch {
+      /* el registro no puede ser quien rompa el manejador de errores */
+    }
+  }
+
+  if (!state.ready) {
+    failBoot(message)
+  }
+}
+
+/** La app no ha llegado a estar lista: quita la pantalla de carga y enseña por que. */
+function failBoot(message: string): void {
+  dismissSplash()
+
+  if (!state.bootError) {
+    state.bootError = `No se pudo iniciar la aplicación: ${message}`
+    render()
+  }
+}
 
 async function bootstrap(): Promise<void> {
   const splashStartedAt = Date.now()
@@ -473,6 +566,12 @@ async function bootstrap(): Promise<void> {
   // Red de seguridad: pase lo que pase con la carga (una consulta colgada, un
   // WebView sin fotogramas), la pantalla de carga se retira sola.
   window.setTimeout(() => dismissSplash(), SPLASH_MS + 2_500)
+  // Y si la app sigue sin arrancar, deja de fingir que esta cargando.
+  window.setTimeout(() => {
+    if (!state.ready) {
+      failBoot('la carga está tardando demasiado. Comprueba que hay espacio libre y vuelve a intentarlo.')
+    }
+  }, BOOT_WATCHDOG_MS)
   // Al volver a tener ventana o foco se repinta: sin fotogramas previos, lo
   // último que se dibujó puede estar desfasado.
   window.addEventListener('focus', render)
@@ -483,27 +582,24 @@ async function bootstrap(): Promise<void> {
   try {
     state.bootPhase = 'Cargando la red de líneas…'
     render()
-    state.network = await loadNetwork()
-    log('info', 'red', `${state.network.lineCount} líneas y ${state.network.directionCount} sentidos cargados.`)
+    const network = await loadNetwork()
+    state.network = network
+    log('info', 'red', `${network.lineCount} líneas y ${network.directionCount} sentidos cargados.`)
 
-    // El horario programado alimenta Info, la puntualidad y los pasos estimados:
-    // si falla, la app sigue siendo plenamente utilizable. Aqui solo se lee lo
-    // que ya hay (descargado o incluido); la busqueda de uno nuevo va despues,
-    // en segundo plano, para no retrasar el arranque.
-    state.bootPhase = 'Cargando el horario del operador…'
-    render()
-    try {
-      const best = await loadBestSchedule(state.network)
-      state.schedule = best.schedule
-      state.scheduleOrigin = best.origin
-      if (state.schedule.stale) {
-        log('warn', 'horario', `El horario en uso caducó el ${state.schedule.validTo ?? 'desconocido'}.`)
-      }
-    } catch (error) {
-      state.scheduleError = 'No se pudo cargar el horario programado; la puntualidad no estará disponible.'
-      log('warn', 'horario', errorMessage(error))
-    }
+    // Con la red hay lo esencial: llegadas, paradas, avisos. El horario
+    // programado (Info, puntualidad, pasos estimados) tarda varios segundos en
+    // leerse y procesarse, y nada de lo anterior depende de el: se carga EN
+    // SEGUNDO PLANO y las pantallas que lo usan enseñan "cargando" hasta que
+    // llega. Si falla, la app sigue siendo plenamente utilizable.
+    //
+    // Se arranca antes de marcar la app como lista para que, desde el primer
+    // fotograma, `scheduleLoading` ya diga la verdad.
+    state.scheduleLoading = true
+    scheduleLoad = loadScheduleInBackground(network)
 
+    // Un error suelto durante la carga pudo enseñar el aviso de fallo: la red ya
+    // esta, asi que se retira.
+    state.bootError = null
     state.ready = true
     dropStaleFavourites()
     backfillTrackingDirections()
@@ -546,6 +642,8 @@ async function bootstrap(): Promise<void> {
     // vuelve a parar la busqueda en cuanto encuentra el autobus. Es la mitad
     // cara del barrido, y nadie la esta mirando.
     void syncRouteWatch()
+    // Autobuses en directo: se paran al ocultar la app y vuelven al mostrarla.
+    syncLiveBuses()
 
     if (document.visibilityState !== 'visible') {
       // No hay nada mas que parar: el aviso tiene que seguir vivo justamente
@@ -605,6 +703,78 @@ async function bootstrap(): Promise<void> {
  * ------------------------------------------------------------------ */
 
 /**
+ * Lee el horario que ya hay (descargado o incluido) sin bloquear la app.
+ *
+ * Aqui solo se lee lo que ya esta; la busqueda de uno nuevo (`refreshScheduleFeed`)
+ * va despues. Nunca rechaza: un fallo se anota y deja `scheduleError`, y la app
+ * sigue. Siempre acaba con `scheduleLoading` a `false` y repintando, llegue o no
+ * el horario.
+ */
+async function loadScheduleInBackground(network: Network): Promise<void> {
+  const startedAt = Date.now()
+  let timedOut = false
+
+  // Adopta el horario si no hay otro ya en uso. Sirve tanto para el camino normal
+  // como para el que llega despues de agotarse la espera.
+  const adopt = (best: Awaited<ReturnType<typeof loadBestSchedule>>): void => {
+    if (state.schedule) {
+      return
+    }
+
+    state.schedule = best.schedule
+    state.scheduleOrigin = best.origin
+    state.scheduleError = null
+
+    if (best.schedule.stale) {
+      log('warn', 'horario', `El horario en uso caducó el ${best.schedule.validTo ?? 'desconocido'}.`)
+    }
+    if (timedOut) {
+      log('info', 'horario', `El horario terminó de cargarse pasados ${Math.round((Date.now() - startedAt) / 1000)} s.`)
+    }
+  }
+
+  const failure = (error: unknown): void => {
+    if (state.schedule) {
+      return
+    }
+    state.scheduleError = 'No se pudo cargar el horario programado; la puntualidad no estará disponible.'
+    log('warn', 'horario', errorMessage(error))
+  }
+
+  try {
+    const load = loadBestSchedule(network)
+    let timer: number | undefined
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = window.setTimeout(() => resolve('timeout'), SCHEDULE_LOAD_TIMEOUT_MS)
+    })
+
+    const outcome = await Promise.race([load, timeout])
+    window.clearTimeout(timer)
+
+    if (outcome === 'timeout') {
+      timedOut = true
+      state.scheduleError = 'El horario del operador está tardando demasiado en cargarse.'
+      log('warn', 'horario', `La carga del horario lleva más de ${SCHEDULE_LOAD_TIMEOUT_MS / 1000} s; se sigue sin él.`)
+      // Si acaba llegando, se adopta igual (y se repinta).
+      load.then(
+        (best) => {
+          adopt(best)
+          render()
+        },
+        failure,
+      )
+    } else {
+      adopt(outcome)
+    }
+  } catch (error) {
+    failure(error)
+  } finally {
+    state.scheduleLoading = false
+    render()
+  }
+}
+
+/**
  * Busca el GTFS oficial vigente y, si mejora al que se usa, lo cambia en
  * caliente. Automatica: solo si toca (`downloadDue`) y en silencio salvo en el
  * registro. Manual (`force`, boton de Ajustes): siempre, y dice lo que paso.
@@ -619,6 +789,11 @@ async function refreshScheduleFeed(force = false): Promise<void> {
     state.scheduleCheck = { checking: true, message: null }
     render()
   }
+
+  // Se compara con el horario EN USO (`scheduleOrigin`): hasta que la carga
+  // inicial no haya decidido cual es, comparar seria hacerlo contra nada y
+  // descargar de mas, o adoptar uno peor encima del que esta a punto de llegar.
+  await scheduleLoad
 
   const result = await checkForNewFeed(network, state.scheduleOrigin, { force })
 
@@ -973,11 +1148,15 @@ async function checkUpdateManually(): Promise<void> {
 
 function dismissSplash(): void {
   const splash = document.querySelector<HTMLElement>('#splash')
-  if (!splash) {
+  // Idempotente: lo llaman el temporizador del arranque, el de seguridad y el
+  // manejador de errores, y solo el primero tiene que hacer algo.
+  if (!splash || splash.classList.contains('is-done')) {
     return
   }
 
   splash.classList.add('is-done')
+  // El fundido es solo CSS (opacidad, sin depender del hilo principal) y deja de
+  // capturar toques en cuanto empieza; quitar el nodo es solo limpieza.
   window.setTimeout(() => splash.remove(), 360)
 }
 
@@ -1633,7 +1812,12 @@ async function refreshOneStop(stopId: string): Promise<void> {
     state.lastRefreshAt = Date.now()
 
     if (feed.status === 'throttled') {
-      showToast('La fuente del operador está limitando las consultas; se muestra el último dato', 'error')
+      showToast(
+        feed.staleCause === 'network'
+          ? 'Sin conexión momentánea con la fuente; se muestra el último dato'
+          : 'La fuente del operador está limitando las consultas; se muestra el último dato',
+        'error',
+      )
     }
   } finally {
     state.refreshing = false
@@ -1657,7 +1841,13 @@ function applyFeed(feed: StopFeed): void {
   }
 
   if (feed.status === 'throttled') {
-    log('warn', 'fuente', 'La web del operador devolvió 429; se amplía el espaciado entre consultas.')
+    log(
+      'warn',
+      'fuente',
+      feed.staleCause === 'network'
+        ? 'Corte momentáneo con la web del operador; se conserva el último dato.'
+        : 'La web del operador devolvió 429; se amplía el espaciado entre consultas.',
+    )
   }
 
   evaluateTracking(feed)
@@ -2641,7 +2831,9 @@ function evaluateMonitors(feed: StopFeed): void {
         level: feed.status === 'throttled' ? 'warn' : 'error',
         note:
           feed.status === 'throttled'
-            ? 'La fuente limitó la consulta (429). Se descarta: un bloqueo no dice nada de la parada.'
+            ? feed.staleCause === 'network'
+              ? 'Corte momentáneo con la fuente. Se descarta: un corte no dice nada de la parada.'
+              : 'La fuente limitó la consulta (429). Se descarta: un bloqueo no dice nada de la parada.'
             : `No se pudo consultar la parada (${feed.message ?? 'error de red'}). Se descarta.`,
       })
       continue
@@ -2717,6 +2909,14 @@ function evaluateMonitors(feed: StopFeed): void {
  * delata que el horario oficial ya no se cumple.
  */
 function recordPass(monitor: MonitorJob, passAt: number, reason: 'jump' | 'gone'): void {
+  // Sin horario aun no hay salidas con las que emparejar el paso, y se guardaria
+  // como "sin salida cercana" un paso que si la tenia. La hora ya esta medida:
+  // se espera a que el horario se decida y se anota entonces.
+  if (state.scheduleLoading) {
+    void scheduleLoad.then(() => recordPass(monitor, passAt, reason))
+    return
+  }
+
   const at = new Date(passAt)
   const dayType = currentDayType(at)
   const observedMinutes = at.getHours() * 60 + at.getMinutes()
@@ -2923,8 +3123,21 @@ function render(): void {
       return
     }
     done = true
+    // Se baja ANTES de pintar: si `paint` lanza, el siguiente `render()` tiene
+    // que poder encolar otro pintado; con la bandera subida la interfaz se
+    // quedaba congelada para siempre.
     renderQueued = false
-    paint()
+    try {
+      paint()
+    } catch (error) {
+      // Un fallo al pintar se anota, pero no se relanza: llegaria al manejador
+      // global, que repinta, y fallaria otra vez en bucle. El siguiente cambio
+      // de estado (o el latido del reloj) lo vuelve a intentar.
+      log('error', 'pintado', errorMessage(error))
+      if (!state.ready) {
+        failBoot(errorMessage(error))
+      }
+    }
   }
 
   // `requestAnimationFrame` no se dispara mientras el WebView cree que la
@@ -3422,6 +3635,23 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
       }
 
       showToast(enabled ? '"Cómo llegar" activado' : '"Cómo llegar" desactivado', 'info')
+      render()
+      return
+    }
+
+    case 'toggle-advanced': {
+      const enabled = !state.settings.advancedFeatures
+      state.settings.advancedFeatures = enabled
+      persistSettings()
+
+      // Al apagarlo se para el refresco y se quitan los autobuses en el acto; el
+      // recorrido vuelve al trazado de siempre en el repintado.
+      if (!enabled) {
+        stopLiveBuses()
+      }
+      mapPaintKey = ''
+
+      showToast(enabled ? 'Funciones avanzadas activadas' : 'Funciones avanzadas desactivadas', 'info')
       render()
       return
     }
@@ -3925,9 +4155,12 @@ function syncMap(): void {
 
   if (!container || !state.network) {
     if (map) {
+      // Al desmontar el mapa se paran tambien los autobuses en directo.
+      stopLiveBuses()
       map.remove()
       map = null
       mapLayer = null
+      liveLayer = null
       resetMapDrawing()
       mapSignature = ''
       mapPaintKey = ''
@@ -3936,6 +4169,7 @@ function syncMap(): void {
   }
 
   if (!map || map.getContainer() !== container) {
+    stopLiveBuses()
     map?.remove()
     map = L.map(container, { zoomControl: false, attributionControl: true })
     L.control.zoom({ position: 'bottomleft' }).addTo(map)
@@ -3959,6 +4193,9 @@ function syncMap(): void {
     }).addTo(map)
     mapLayer = L.layerGroup().addTo(map)
     mapMeLayer = L.layerGroup().addTo(map)
+    // Autobuses en directo ("Funciones avanzadas"): capa propia, encima de las
+    // paradas, que solo se llena con el ajuste encendido.
+    liveLayer = L.layerGroup().addTo(map)
     resetMapDrawing()
     // Un marcador que se quedó dibujado solo porque su globo estaba abierto se
     // quita en cuanto el globo se cierra. Se deja para despues del evento: en
@@ -3992,6 +4229,9 @@ function syncMap(): void {
     state.search.mapExpanded ? 'full' : 'inline'
   }|${state.geo.location ? 'geo' : ''}`
 
+  // Autobuses en directo: arranca, cambia de linea o se para segun el ajuste,
+  // la linea elegida y si la app esta a la vista. Barato si no cambia nada.
+  syncLiveBuses()
 
   if (signature === mapSignature) {
     map.invalidateSize()
@@ -4104,6 +4344,212 @@ function paintNearbyMarkers(): void {
   })
 
   reconcileMapLayer('cerca', items)
+}
+
+/* ---- Funciones avanzadas: autobuses en directo y recorrido oficial ---- */
+
+/*
+ * Todo esto existe solo con el ajuste "Funciones avanzadas" encendido. Reglas:
+ *
+ *  - Apagado no hay capa, temporizador ni peticion alguna.
+ *  - Las posiciones se piden cada 15 s como mucho, solo con el mapa del
+ *    buscador montado y la app a la vista. Ocultar la app, desmontar el mapa o
+ *    apagar el ajuste lo para todo en el acto.
+ *  - Nada pasa por la cola de llegadas (ver `operator-live.ts`): los avisos de
+ *    proximo bus no pierden turno por un extra.
+ */
+
+/** Capa de los autobuses en directo dentro del mapa del buscador. */
+let liveLayer: L.LayerGroup | null = null
+/** Marcador de cada autobus, por vehiculo: se mueven en vez de rehacerse. */
+const liveMarkers = new Map<string, L.Marker>()
+/** Temporizador del siguiente refresco, o `null` si no hay nada en marcha. */
+let liveTimer: number | null = null
+/** Linea filtrada ('' = todas) de la tanda en curso; `null` = parado. */
+let liveLine: string | null = null
+/** Sube con cada arranque o parada: una respuesta de una tanda vieja se descarta. */
+let liveGeneration = 0
+/** Lineas cuyo recorrido oficial ya se ha pedido en esta sesion. */
+const officialRouteRequested = new Set<string>()
+
+/** Deberian verse ahora los autobuses en directo? */
+function liveBusesWanted(): boolean {
+  return (
+    state.settings.advancedFeatures &&
+    map !== null &&
+    liveLayer !== null &&
+    document.visibilityState === 'visible'
+  )
+}
+
+/** Linea por la que filtrar: la del recorrido o la elegida; '' = todas. */
+function liveLineFilter(): string {
+  if (state.search.mode === 'cerca') {
+    return ''
+  }
+  const direction = state.network?.directionByKey.get(state.search.directionKey)
+  return direction?.key.split('|')[0] ?? state.search.lineId ?? ''
+}
+
+/** Arranca, reorienta o para el refresco segun el estado actual. */
+function syncLiveBuses(): void {
+  if (!liveBusesWanted()) {
+    if (liveLine !== null || liveTimer !== null || liveMarkers.size > 0) {
+      stopLiveBuses()
+    }
+    return
+  }
+
+  const line = liveLineFilter()
+  if (line === liveLine) {
+    return
+  }
+
+  // Otra linea (o primera vez): se empieza de cero con la nueva.
+  stopLiveBuses()
+  liveLine = line
+  const generation = liveGeneration
+  void pollLiveBuses(generation)
+}
+
+/** Para el refresco y quita los autobuses del mapa. */
+function stopLiveBuses(): void {
+  liveGeneration += 1
+  liveLine = null
+  if (liveTimer !== null) {
+    window.clearTimeout(liveTimer)
+    liveTimer = null
+  }
+  for (const marker of liveMarkers.values()) {
+    liveLayer?.removeLayer(marker)
+  }
+  liveMarkers.clear()
+}
+
+async function pollLiveBuses(generation: number): Promise<void> {
+  liveTimer = null
+  if (generation !== liveGeneration || !liveBusesWanted() || liveLine === null) {
+    return
+  }
+
+  const line = liveLine
+  // El catalogo trae el nombre oficial del globo; se pide una vez al dia.
+  const [vehicles] = await Promise.all([
+    fetchVehiclePositions(line || undefined),
+    fetchOperatorLines(),
+  ])
+
+  // Mientras tanto se pudo cambiar de linea, ocultar la app o apagar el ajuste.
+  if (generation !== liveGeneration || !liveBusesWanted()) {
+    return
+  }
+
+  paintLiveBuses(vehicles)
+  liveTimer = window.setTimeout(() => void pollLiveBuses(generation), POSITIONS_MIN_INTERVAL_MS)
+}
+
+/** Lleva la capa a la lista nueva: mueve los que siguen, quita los que no. */
+function paintLiveBuses(vehicles: VehiclePosition[]): void {
+  if (!liveLayer) {
+    return
+  }
+
+  const seen = new Set<string>()
+  for (const vehicle of vehicles) {
+    seen.add(vehicle.vehicleId)
+    const icon = buildBusIcon(vehicle)
+    const popup = buildBusPopup(vehicle)
+    const existing = liveMarkers.get(vehicle.vehicleId)
+
+    if (existing) {
+      existing.setLatLng([vehicle.lat, vehicle.lon])
+      existing.setIcon(icon)
+      existing.setPopupContent(popup)
+      continue
+    }
+
+    const marker = L.marker([vehicle.lat, vehicle.lon], { icon, keyboard: false, zIndexOffset: 2000 })
+    marker.bindPopup(popup, {
+      className: 'map-popup',
+      closeButton: true,
+      maxWidth: 240,
+      autoPanPadding: [16, 16],
+      autoPanPaddingTopLeft: [16, 64],
+    })
+    liveLayer.addLayer(marker)
+    liveMarkers.set(vehicle.vehicleId, marker)
+  }
+
+  for (const [vehicleId, marker] of liveMarkers) {
+    if (!seen.has(vehicleId)) {
+      liveLayer.removeLayer(marker)
+      liveMarkers.delete(vehicleId)
+    }
+  }
+}
+
+/** Autobus en el mapa: numero de linea en su color y una flecha hacia donde va. */
+function buildBusIcon(vehicle: VehiclePosition): L.DivIcon {
+  const color = state.network?.getLineColor(vehicle.lineId) ?? '#173764'
+  const arrow = vehicle.bearing === null
+    ? ''
+    : `<span class="map-bus-heading" style="transform:rotate(${Math.round(vehicle.bearing)}deg)"><span class="map-bus-arrow"></span></span>`
+
+  return L.divIcon({
+    className: '',
+    html: `<span class="map-bus" style="--bus:${esc(color)};--bus-text:${esc(readableTextColor(color))}">${arrow}<span class="map-bus-line">${esc(
+      vehicle.lineId,
+    )}</span></span>`,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -16],
+  })
+}
+
+function buildBusPopup(vehicle: VehiclePosition): string {
+  const name = knownOperatorLineName(vehicle.lineId) ?? vehicle.lineName
+  const speed = vehicle.speedKmh === null ? '' : vehicle.speedKmh > 0 ? `${vehicle.speedKmh} km/h` : 'Parado'
+
+  return `
+    <div class="map-popup-body">
+      <strong class="map-popup-name">${esc(`Línea ${vehicle.lineId}${name ? ` — ${name}` : ''}`)}</strong>
+      <span class="map-popup-code">${esc(`Autobús #${vehicle.vehicleId}`)}${speed ? ` · ${esc(speed)}` : ''}</span>
+    </div>
+  `
+}
+
+/**
+ * Trazado oficial de una linea, ya en memoria, o `null`.
+ *
+ * Con el ajuste encendido, la primera vez lo pide y, cuando llega, repinta el
+ * recorrido. Si no llega nunca se queda el trazado de siempre.
+ */
+function officialRoutePath(lineId: string): Array<[number, number]> | null {
+  if (!state.settings.advancedFeatures || !lineId) {
+    return null
+  }
+
+  const cached = cachedOfficialRoute(lineId)
+  if (cached !== undefined) {
+    return cached?.path ?? null
+  }
+
+  if (!officialRouteRequested.has(lineId)) {
+    officialRouteRequested.add(lineId)
+    void fetchOfficialRoute(lineId).then((route) => {
+      // Se pudo apagar el ajuste o cambiar de linea mientras tanto.
+      if (!route || !map || !state.settings.advancedFeatures) {
+        if (!route) {
+          // Un fallo no se recuerda para siempre: otra visita puede reintentar.
+          officialRouteRequested.delete(lineId)
+        }
+        return
+      }
+      mapPaintKey = ''
+      paintStopMarkers()
+    })
+  }
+  return null
 }
 
 /* ---- Dibujo reconciliado del mapa del buscador ---- */
@@ -4272,9 +4718,13 @@ function paintStopMarkers(): void {
   // porque el numero de orden ES la informacion. Sin recorrido, lo que decide
   // el dibujo es el nivel de acercamiento.
   const grouping = showingAll && zoom < CLUSTER_MAX_ZOOM
+  // Recorrido oficial de la linea ("Funciones avanzadas"). Si aun no esta, o
+  // falla, se dibuja el trazado de siempre uniendo paradas.
+  const officialPath = showingAll ? null : officialRoutePath(direction.key.split('|')[0] ?? '')
   // "Estás aquí" va en su propia capa (`paintMapMe`) y ya no entra en la firma:
   // una lectura nueva del GPS no tiene por que tocar las paradas.
   const key = [
+    officialPath ? 'oficial' : 'paradas',
     state.search.directionKey || 'todas',
     state.search.selectedStopId ?? '',
     grouping ? `grupo:${Math.floor(zoom)}` : 'sueltas',
@@ -4327,7 +4777,13 @@ function paintStopMarkers(): void {
 
   // El trazado une las paradas en el orden real del trayecto. Sin recorrido
   // elegido no hay orden que unir: las paradas de la red no son una linea.
-  if (!showingAll && points.length > 1) {
+  if (!showingAll && officialPath) {
+    items.push({
+      id: 'trazado',
+      sig: `${color}|oficial`,
+      create: () => L.polyline(officialPath, { color, weight: 5, opacity: 0.75, interactive: false }),
+    })
+  } else if (!showingAll && points.length > 1) {
     items.push({
       id: 'trazado',
       sig: color,

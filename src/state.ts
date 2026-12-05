@@ -378,6 +378,17 @@ export interface AppState {
 
   network: Network | null
   schedule: ScheduleDataset | null
+  /**
+   * El horario se esta cargando en segundo plano.
+   *
+   * La app esta lista (`ready`) en cuanto esta la red de lineas, SIN esperar al
+   * horario: leerlo y procesarlo tarda varios segundos y nada de lo esencial
+   * (llegadas, avisos, favoritas) lo necesita. Mientras vale `true`, un
+   * `schedule` nulo significa "todavia no", no "no se pudo": las pantallas que
+   * lo usan enseñan "cargando" en vez de un error o una tabla vacia. Cuando
+   * acaba, con o sin horario, vuelve a `false`.
+   */
+  scheduleLoading: boolean
   scheduleError: string | null
   /** De donde sale el horario en uso (descargado o incluido) y sus fechas. */
   scheduleOrigin: ScheduleOrigin | null
@@ -680,6 +691,15 @@ export interface AppSettings {
    */
   experimentalMaps: boolean
 
+  /**
+   * Funciones avanzadas: retraso, hora programada, distancia y velocidad en
+   * cada llegada, y autobuses en directo y recorrido oficial en el mapa.
+   *
+   * Apagadas por defecto y apagadas de verdad: con este ajuste en false no se
+   * pinta nada nuevo ni sale una sola peticion extra hacia la web del operador.
+   */
+  advancedFeatures: boolean
+
   /** Tema de la interfaz. Por defecto sigue al del sistema. */
   theme: ThemePreference
 }
@@ -688,6 +708,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   vibrateOnApproach: true,
   trackingBusTarget: 1,
   experimentalMaps: false,
+  advancedFeatures: false,
   theme: 'system',
 }
 
@@ -800,6 +821,7 @@ export const state: AppState = {
 
   network: null,
   schedule: null,
+  scheduleLoading: false,
   scheduleError: null,
   scheduleOrigin: null,
   scheduleCheck: { checking: false, message: null },
@@ -1284,6 +1306,8 @@ function readSettings(): AppSettings {
   if (settings.theme !== 'light' && settings.theme !== 'dark') {
     settings.theme = 'system'
   }
+  // Solo un `true` de verdad enciende las funciones avanzadas.
+  settings.advancedFeatures = settings.advancedFeatures === true
   // "Cómo llegar" deshabilitado: aunque se encendiera en una versión anterior,
   // aquí no puede quedar encendido (ni pedir ubicación, ni cargar el callejero).
   if (!ROUTE_PLANNER_ENABLED) {

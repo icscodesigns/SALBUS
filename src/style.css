@@ -164,15 +164,18 @@ p {
   gap: 6px;
   background: linear-gradient(160deg, var(--brand-500), var(--brand-700));
   color: #fff;
-  animation: splash-out 0.32s ease 1s forwards;
-}
-
-.splash.is-held {
-  animation: none;
+  /* Se retira SOLO con CSS, a su hora y sin esperar a ningun script: el
+     desvanecido es de opacidad (lo ejecuta el compositor aunque el hilo
+     principal este ocupado procesando datos) y `splash-release` le quita los
+     toques en cuanto empieza, para que nunca tape la app aunque la pagina vaya
+     lenta. `will-change` la mantiene en su propia capa para que el fundido no
+     obligue a repintar nada. */
+  will-change: opacity;
+  animation: splash-out 0.32s ease 1s forwards, splash-release 0.01s step-start 1s forwards;
 }
 
 .splash.is-done {
-  animation: splash-out 0.32s ease forwards;
+  animation: splash-out 0.32s ease forwards, splash-release 0.01s step-start forwards;
 }
 
 .splash-mark {
@@ -257,10 +260,19 @@ p {
   }
 }
 
+/* Solo opacidad: es lo unico que el compositor anima sin el hilo principal. */
 @keyframes splash-out {
   to {
     opacity: 0;
-    visibility: hidden;
+  }
+}
+
+/* Con `step-start` salta al final al instante: deja de capturar toques justo
+   cuando empieza a desvanecerse. No toca `visibility`: eso ocultaria la pantalla
+   de golpe, sin fundido. */
+@keyframes splash-release {
+  to {
+    pointer-events: none;
   }
 }
 
@@ -793,6 +805,31 @@ button.card-head {
 .arrival-meta {
   font-size: 12px;
   color: var(--text-2);
+}
+
+/* Funciones avanzadas: retraso, hora programada, distancia y velocidad. Linea
+   secundaria pequena que PARTE en vez de recortar: en un movil estrecho las
+   cuatro piezas no caben en un renglon y cortarlas escondia justo la ultima. */
+.arrival-extra {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.arrival-extra > span {
+  white-space: nowrap;
+}
+
+.arrival-delay {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.arrival-delay.is-late {
+  color: var(--warn);
 }
 
 .arrival-eta {
@@ -3145,6 +3182,56 @@ button.tour-backdrop {
   transform: scale(1.2);
 }
 
+/* Autobus en directo (Funciones avanzadas): numero de linea en su color y una
+   flecha que gira con el rumbo. Borde blanco y sombra fijos, como las demas
+   chinchetas: las teselas son claras tambien en modo oscuro. Cuadrado con
+   esquinas redondeadas para no confundirlo con una parada (circulo). */
+.map-bus {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--bus, #173764);
+  color: var(--bus-text, #fff);
+  border: 2px solid #fff;
+  /* Aro oscuro por fuera del blanco: distingue el autobus de las paradas de su
+     misma linea, que llevan el mismo color. */
+  box-shadow: 0 0 0 1.5px #0b1f52, 0 2px 6px rgba(6, 12, 26, 0.45);
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.map-bus-line {
+  position: relative;
+  z-index: 1;
+  max-width: 24px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* La flecha va en un aro que gira entero alrededor del centro. */
+.map-bus-heading {
+  position: absolute;
+  inset: -9px;
+  pointer-events: none;
+}
+
+.map-bus-arrow {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 0;
+  height: 0;
+  margin-left: -5px;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 7px solid #0b1f52;
+  filter: drop-shadow(0 0 1px #fff) drop-shadow(0 0 1px #fff);
+}
+
 /* Extremos de una ruta: salida hueca, llegada maciza. */
 .map-end {
   display: block;
@@ -4280,6 +4367,18 @@ button.tour-backdrop {
 .traffic-cut-dates {
   font-size: 13px;
   line-height: 1.35;
+  color: var(--text-2);
+}
+
+/* Horario cargandose en segundo plano (Info y fichas de parada). */
+/* Sin cabecera de tarjeta que le de aire por arriba (el `.card-body` no lleva
+   relleno superior), asi que se lo pone aqui. */
+.schedule-loading .card-body {
+  padding-top: 16px;
+}
+
+.schedule-loading-note {
+  padding: 4px 2px;
   color: var(--text-2);
 }
 

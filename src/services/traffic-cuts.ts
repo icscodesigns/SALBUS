@@ -133,21 +133,34 @@ export interface LineImpact {
  * Fechas                                                               *
  * ------------------------------------------------------------------ */
 
+/** Hora opcional tras la fecha; se ignora. */
+const CUT_DATE_TIME = String.raw`(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?)?`
+const CUT_DATE_DAY_FIRST = new RegExp(String.raw`^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})${CUT_DATE_TIME}\s*$`)
+const CUT_DATE_YEAR_FIRST = new RegExp(String.raw`^\s*(\d{4})-(\d{1,2})-(\d{1,2})${CUT_DATE_TIME}\s*$`)
+
 /**
- * "dd/MM/yyyy" -> "YYYY-MM-DD", o null si no es una fecha real.
+ * Fecha de la fuente -> "YYYY-MM-DD", o null si no es una fecha real.
+ *
+ * El formato de hoy es "dd/MM/yyyy", pero la fuente la rellena una persona y
+ * puede cambiar: también se aceptan "yyyy-MM-dd", "dd-MM-yyyy" y, con hora
+ * detrás ("dd/MM/yyyy HH:mm[:ss]", "yyyy-MM-ddTHH:mm:ss"), que se ignora: los
+ * cortes son de días completos.
  *
  * Se comprueba que el día exista (31/02 no vale), porque `Date` lo corregiría
  * en silencio al día 3 de marzo y un corte acabaría en una fecha inventada.
  */
 export function parseCutDate(value: unknown): string | null {
-  const match = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/.exec(String(value ?? ''))
+  const text = String(value ?? '')
+  const dayFirst = CUT_DATE_DAY_FIRST.exec(text)
+  const yearFirst = dayFirst ? null : CUT_DATE_YEAR_FIRST.exec(text)
+  const match = dayFirst ?? yearFirst
   if (!match) {
     return null
   }
 
-  const day = Number.parseInt(match[1], 10)
+  const day = Number.parseInt(dayFirst ? match[1] : match[3], 10)
   const month = Number.parseInt(match[2], 10)
-  const year = Number.parseInt(match[3], 10)
+  const year = Number.parseInt(dayFirst ? match[3] : match[1], 10)
 
   const check = new Date(Date.UTC(year, month - 1, day))
   if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
@@ -446,8 +459,9 @@ export function describeSourceUpdate(sourceModified: number | null, fetchedAt: n
  *
  * Un elemento mal formado (sin fechas reales, sin geometría) se salta sin
  * tirar el resto: la fuente la rellena una persona. Si el documento entero no
- * es un `FeatureCollection` sí falla, porque entonces no es lo que se esperaba
- * y guardarlo como «sin cortes» sería mentir.
+ * es un `FeatureCollection`, o trae elementos y ninguno se puede leer, sí
+ * falla, porque entonces no es lo que se esperaba y guardarlo como «sin
+ * cortes» sería mentir.
  */
 export function parseTrafficCuts(body: string): TrafficCut[] {
   const document = JSON.parse(body.replace(/^﻿/, '')) as unknown
@@ -477,6 +491,15 @@ export function parseTrafficCuts(body: string): TrafficCut[] {
       end,
       parts,
     })
+  }
+
+  // Elementos hay pero ninguno se ha podido leer: la fuente ha cambiado de
+  // formato (fechas, geometría). Devolver [] se pintaría como «no hay cortes»
+  // y pisaría la última caché buena; mejor fallar y conservarla.
+  if (cuts.length === 0 && features.length > 0) {
+    throw new Error(
+      `La fuente de cortes de tráfico trae ${features.length} elementos pero ninguno se puede leer (¿ha cambiado el formato?).`,
+    )
   }
 
   return cuts
@@ -528,7 +551,37 @@ export async function fetchTrafficCuts(): Promise<TrafficCutsDownload> {
   return { cuts: parseTrafficCuts(body), sourceModified: sourceModifiedFromHeaders(headers) }
 }
 
+/** Tiempo máximo de la petición del navegador (en Android lo limita CapacitorHttp). */
+const FETCH_TIMEOUT_MS = 15_000
+
+/** Espera antes del único reintento ante fallo de red o 5xx. */
+const RETRY_DELAY_MS = 2_000
+
+/** Error con el código HTTP, para decidir si merece reintento. */
+class HttpStatusError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super(`La fuente de cortes de tráfico respondió ${status}.`)
+    this.status = status
+  }
+}
+
 async function httpGetText(url: string): Promise<{ body: string, headers: unknown }> {
+  try {
+    return await httpGetTextOnce(url)
+  } catch (error) {
+    // Un corte de red momentáneo o un 5xx suele pasar solo; un 4xx no.
+    const transient = !(error instanceof HttpStatusError) || error.status >= 500
+    if (!transient) {
+      throw error
+    }
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS))
+    return httpGetTextOnce(url)
+  }
+}
+
+async function httpGetTextOnce(url: string): Promise<{ body: string, headers: unknown }> {
   if (Capacitor.isNativePlatform()) {
     const response = await CapacitorHttp.get({
       url,
@@ -541,7 +594,7 @@ async function httpGetText(url: string): Promise<{ body: string, headers: unknow
     })
 
     if (response.status !== 200) {
-      throw new Error(`La fuente de cortes de tráfico respondió ${response.status}.`)
+      throw new HttpStatusError(response.status)
     }
 
     return {
@@ -551,11 +604,17 @@ async function httpGetText(url: string): Promise<{ body: string, headers: unknow
   }
 
   // Sin CORS en la fuente, este fetch falla en el navegador: es lo esperado.
-  const response = await fetch(url)
-  if (!response.ok) {
-    throw new Error(`La fuente de cortes de tráfico respondió ${response.status}.`)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+  try {
+    const response = await fetch(url, { signal: controller.signal })
+    if (!response.ok) {
+      throw new HttpStatusError(response.status)
+    }
+    return { body: await response.text(), headers: response.headers }
+  } finally {
+    clearTimeout(timer)
   }
-  return { body: await response.text(), headers: response.headers }
 }
 
 /* ------------------------------------------------------------------ *

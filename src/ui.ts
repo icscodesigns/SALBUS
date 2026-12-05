@@ -190,7 +190,8 @@ export function feedPill(feed: StopFeed | undefined): string {
   }
 
   if (feed.status === 'throttled') {
-    return `<span class="pill is-warn">Fuente saturada · dato de ${esc(formatAge(feed.fetchedAt))}</span>`
+    const cause = feed.staleCause === 'network' ? 'Sin conexión momentánea' : 'Fuente saturada'
+    return `<span class="pill is-warn">${cause} · dato de ${esc(formatAge(feed.fetchedAt))}</span>`
   }
 
   return `<span class="pill is-error">Sin conexión</span>`
@@ -235,7 +236,8 @@ export function syncState(
     return { tone: 'error', label: 'Sin conexión con la fuente' }
   }
   if (feed.status === 'throttled') {
-    return { tone: 'warn', label: `Fuente saturada · dato de ${formatAge(feed.fetchedAt)}` }
+    const cause = feed.staleCause === 'network' ? 'Sin conexión momentánea' : 'Fuente saturada'
+    return { tone: 'warn', label: `${cause} · dato de ${formatAge(feed.fetchedAt)}` }
   }
   if (feed.status === 'empty') {
     return { tone: 'idle', label: `Sin servicio ahora · ${formatAge(feed.fetchedAt)}` }

@@ -1,4 +1,5 @@
 import { getClientHealth, MIN_REQUEST_SPACING_MS } from './services/arrivals'
+import { describeArrivalDetail } from './services/arrival-parser'
 import {
   nearestStops,
   type BusLeg,
@@ -1815,7 +1816,11 @@ function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
 function renderScheduleFallback(stopId: string): string {
   const schedule = state.schedule
   if (!schedule) {
-    return ''
+    // El horario aun se esta leyendo: se avisa en vez de callar, porque en unos
+    // segundos aparecera el boton y quien mira no sabria por que faltaba.
+    return state.scheduleLoading
+      ? `<div class="schedule-fallback"><p class="text-tiny schedule-loading-note" role="status">Cargando el horario para poder ofrecer tiempos estimados…</p></div>`
+      : ''
   }
 
   if (!state.scheduleFallbackStops[stopId]) {
@@ -1882,10 +1887,46 @@ function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): 
           showStop ? describeArrival(stopId, arrival.lineId) : lineOf(arrival.lineId)?.title ?? `Línea ${arrival.lineId}`,
         )}</p>
         <p class="arrival-meta">${esc(meta)}</p>
+        ${renderArrivalExtra(arrival)}
       </div>
       <div class="arrival-eta">${renderEta(arrival)}</div>
     </article>
   `
+}
+
+/**
+ * Linea secundaria de "Funciones avanzadas": retraso, hora programada,
+ * distancia y velocidad del autobus. Sin el ajuste, o sin ningun dato extra
+ * (llegadas del servicio nativo o del horario), no pinta nada.
+ */
+function renderArrivalExtra(arrival: Arrival): string {
+  if (!state.settings.advancedFeatures) {
+    return ''
+  }
+
+  const detail = describeArrivalDetail(arrival)
+  if (!detail) {
+    return ''
+  }
+
+  const pieces: Array<{ text: string, className: string }> = []
+  if (detail.delay) {
+    pieces.push({ text: detail.delay, className: `arrival-delay${detail.late ? ' is-late' : ''}` })
+  }
+  for (const part of detail.rest) {
+    pieces.push({ text: part, className: '' })
+  }
+
+  // El separador va DENTRO de la pieza anterior y sin partir: si el renglon no
+  // da para mas, se corta despues del punto y el siguiente no empieza con "·".
+  const html = pieces
+    .map((piece, index) => {
+      const sep = index < pieces.length - 1 ? '<span class="arrival-extra-sep" aria-hidden="true"> ·</span>' : ''
+      return `<span class="arrival-extra-part"><span${piece.className ? ` class="${piece.className}"` : ''}>${esc(piece.text)}</span>${sep}</span>`
+    })
+    .join(' ')
+
+  return `<p class="arrival-extra">${html}</p>`
 }
 
 /* ================================================================== *
@@ -2030,6 +2071,7 @@ function renderMonitor(): string {
       <p>Media de paso real observada frente al horario programado.</p>
     </div>
     ${renderMonitorCostNotice()}
+    ${state.scheduleLoading && !state.schedule ? notice('info', 'Cargando el horario del operador: las salidas programadas aparecerán en unos segundos.') : ''}
     ${state.schedule?.stale ? renderScheduleOrigin() : ''}
     ${state.monitors.map((monitor) => renderMonitorCard(monitor)).join('')}
   `
@@ -2658,7 +2700,10 @@ function renderLineInfo(): string {
     return notice('error', 'La red de líneas no está disponible.')
   }
 
-  if (!state.schedule) {
+  // Sin horario Y sin que se este cargando es un fallo; mientras carga, la
+  // pantalla se enseña igual (los selectores salen de la red, que ya esta) y
+  // solo el hueco de las horas dice que esta en camino.
+  if (!state.schedule && !state.scheduleLoading) {
     return notice(
       'warn',
       state.scheduleError
@@ -2713,7 +2758,9 @@ function renderLineInfo(): string {
     ${renderScheduleOrigin()}
 
     ${
-      line && direction
+      !state.schedule
+        ? renderScheduleLoading()
+        : line && direction
         ? renderDirectionSchedule(line, direction)
         : `<section class="card"><div class="card-body">${emptyState(
             'clock',
@@ -2721,6 +2768,26 @@ function renderLineInfo(): string {
             'Verás las horas de salida de cabecera para cada día, con el primero, el último y los descansos señalados.',
           )}</div></section>`
     }
+  `
+}
+
+/**
+ * El hueco del horario mientras se lee en segundo plano.
+ *
+ * Tarda unos segundos desde que la app esta lista. Un hueco en blanco, o peor un
+ * "sin horario", se leeria como un fallo; esto dice que viene en camino y
+ * reserva el sitio con la misma silueta que tendra la tabla.
+ */
+function renderScheduleLoading(): string {
+  return `
+    <section class="card schedule-loading" role="status" aria-live="polite">
+      <div class="card-body">
+        <p class="text-muted">Cargando el horario del operador…</p>
+        <div class="skeleton skeleton-row"></div>
+        <div class="skeleton skeleton-row"></div>
+        <div class="skeleton skeleton-row"></div>
+      </div>
+    </section>
   `
 }
 
@@ -3252,15 +3319,25 @@ function settingsPanels(): SettingsPanelDefinition[] {
     },
   ]
 
-  if (ROUTE_PLANNER_ENABLED) {
-    panels.push({
-      id: 'experimental',
-      iconName: 'map',
-      title: 'Experimental',
-      summary: () => (state.settings.experimentalMaps ? 'Cómo llegar encendido' : 'En pruebas'),
-      body: renderExperimentalCard,
-    })
-  }
+  // Siempre presente: aloja "Funciones avanzadas" aunque "Cómo llegar" este
+  // deshabilitado en esta compilacion.
+  panels.push({
+    id: 'experimental',
+    iconName: 'map',
+    title: 'Experimental',
+    summary: () => {
+      const advanced = state.settings.advancedFeatures
+      const maps = ROUTE_PLANNER_ENABLED && state.settings.experimentalMaps
+      if (advanced && maps) {
+        return 'Funciones avanzadas y Cómo llegar'
+      }
+      if (advanced) {
+        return 'Funciones avanzadas encendidas'
+      }
+      return maps ? 'Cómo llegar encendido' : 'En pruebas'
+    },
+    body: renderExperimentalCard,
+  })
 
   panels.push(
     {
@@ -3546,7 +3623,7 @@ function renderScheduleFeedCard(): string {
         <dl class="kv">
           <dt>Origen</dt><dd>${
             !origin
-              ? 'no disponible'
+              ? state.scheduleLoading ? 'cargando…' : 'no disponible'
               : origin.kind === 'downloaded'
                 ? 'Descargado'
                 : 'Incluido en la app (reserva)'
@@ -3565,9 +3642,11 @@ function renderScheduleFeedCard(): string {
         ${check.message ? notice(check.message.tone, check.message.text) : ''}
         <div class="btn-row">
           <button class="btn btn-secondary" type="button" data-action="check-schedule-feed" ${
-            check.checking ? 'disabled' : ''
+            check.checking || state.scheduleLoading ? 'disabled' : ''
           }>
-            ${icon('refresh')} ${check.checking ? 'Buscando…' : 'Buscar horario nuevo'}
+            ${icon('refresh')} ${
+              check.checking ? 'Buscando…' : state.scheduleLoading ? 'Cargando el horario…' : 'Buscar horario nuevo'
+            }
           </button>
         </div>
         <p class="text-tiny">
@@ -3796,19 +3875,30 @@ function renderExperimentalCard(): string {
       <p class="set-sub-lead">En pruebas: puede cambiar o desaparecer</p>
       <div class="set-sub-body">
         ${renderSettingRow(
-          'map',
-          'Cómo llegar',
-          'Cálculo de rutas en autobús entre dos puntos, dentro de la pestaña Info. Apagado no consume nada.',
-          state.settings.experimentalMaps,
-          'toggle-maps',
+          'bus',
+          'Funciones avanzadas',
+          'Retraso, hora programada, distancia y velocidad en cada llegada, y autobuses en directo con el recorrido oficial en el mapa. Usa datos extra de la web del operador; apagado no consulta nada.',
+          state.settings.advancedFeatures,
+          'toggle-advanced',
         )}
+        ${
+          ROUTE_PLANNER_ENABLED
+            ? `${renderSettingRow(
+                'map',
+                'Cómo llegar',
+                'Cálculo de rutas en autobús entre dos puntos, dentro de la pestaña Info. Apagado no consume nada.',
+                state.settings.experimentalMaps,
+                'toggle-maps',
+              )}
         <p class="text-tiny">
           Las rutas se calculan con el recorrido publicado de las líneas, así que los minutos son
           estimaciones y no horarios en firme. No consulta los tiempos de llegada en tiempo real:
           esa cola es para los seguimientos de próximo bus. El otro apartado de Info, los horarios
           de cada línea, no depende de este interruptor: sale del horario del operador que ya viaja
           dentro de la aplicación.
-        </p>
+        </p>`
+            : ''
+        }
       </div>
     </section>
   `

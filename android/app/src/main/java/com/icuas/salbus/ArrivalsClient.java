@@ -1,7 +1,8 @@
 package com.icuas.salbus;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -12,6 +13,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,7 +28,14 @@ import org.json.JSONObject;
  *  - lee el JSON de la API oficial y calcula los minutos desde la hora prevista,
  *  - descarta la fila repetida que las cabeceras publican por cada sentido,
  *  - distingue "sin servicio" de un error de red, y el muro de verificacion de
- *    Cloudflare de un rechazo de verdad.
+ *    Cloudflare de un rechazo de verdad,
+ *  - reintenta UNA vez, tras una pausa, ante un fallo de red o un 5xx de
+ *    pasarela (nunca ante un 429, un 403 ni el muro: ahi insistir empeora),
+ *  - descarta filas con la hora absurda (demasiado lejos o ya pasada), igual
+ *    que la web.
+ *
+ * `fetch` bloquea (red y pausa del reintento): solo se llama desde el hilo de
+ * fondo del servicio (`Cycle.get` en `BusTrackingService`).
  *
  * LA FUENTE CAMBIO: hasta 2026 esto raspaba el HTML de `/tiempos-de-llegada/`.
  * El sitio se rehizo en Next.js y ese HTML ya no trae llegadas.
@@ -41,6 +52,34 @@ final class ArrivalsClient {
     private static final String USER_AGENT =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
             + "Chrome/120.0.0.0 Mobile Safari/537.36";
+
+    /** Pausa antes del unico reintento ante un fallo de red o un 5xx. */
+    private static final long RETRY_DELAY_MS = 1500;
+
+    /** Una respuesta mayor que esto no es la de la API: se descarta sin leerla entera. */
+    private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+    /** Hora prevista a mas de esto en el futuro: dato absurdo (igual que la web). */
+    private static final long MAX_FUTURE_MS = 6L * 60 * 60_000;
+
+    /** Hora prevista pasada hace mas de esto: dato absurdo (igual que la web). */
+    private static final long MAX_PAST_MS = 30L * 60_000;
+
+    /** Las fuentes sin huso hablan en hora de Salamanca, no en la del dispositivo. */
+    private static final String SOURCE_TIME_ZONE = "Europe/Madrid";
+
+    /**
+     * "2026-09-19T12:00", "2026-09-19T12:00:00", "2026-09-19T12:00:00.123456",
+     * con huso opcional: "Z", "+02:00", "+0200" o "+02". Acepta espacio en vez
+     * de "T" y coma como separador de fracciones.
+     */
+    private static final Pattern INSTANT_PATTERN = Pattern.compile(
+        "^(\\d{4}-\\d{2}-\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?(?:[.,](\\d+))?\\s*"
+            + "(Z|[+-]\\d{2}(?::?\\d{2})?)?$");
+
+    /** Codigo de linea razonable ("4", "N1", "C-2"); el mismo filtro que la web. */
+    private static final Pattern LINE_CODE_PATTERN =
+        Pattern.compile("^[\\p{L}\\p{N}][\\p{L}\\p{N} ._/-]{0,7}$");
 
     /** Mismo umbral que la web: por debajo de esto el autobus esta entrando. */
     private static final int ARRIVING_DISTANCE_METERS = 200;
@@ -70,6 +109,9 @@ final class ArrivalsClient {
     static final class Result {
         final int status;
         final List<Arrival> arrivals = new ArrayList<>();
+
+        /** Error que merece un reintento (red, 5xx de pasarela). Solo lo usa `fetch`. */
+        boolean retryable = false;
 
         Result(int status) {
             this.status = status;
@@ -114,7 +156,29 @@ final class ArrivalsClient {
         }
     }
 
+    /**
+     * Consulta la parada. Ante un fallo de red (incluido el tiempo agotado) o un
+     * 500/502/503/504 sin muro de Cloudflare reintenta una sola vez tras
+     * {@link #RETRY_DELAY_MS}. Un 429, un 403 o el muro no se reintentan: es la
+     * fuente pidiendo que se afloje el ritmo.
+     */
     static Result fetch(String stopId) {
+        Result result = fetchOnce(stopId);
+
+        if (result.retryable) {
+            try {
+                Thread.sleep(RETRY_DELAY_MS);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return result;
+            }
+            result = fetchOnce(stopId);
+        }
+
+        return result;
+    }
+
+    private static Result fetchOnce(String stopId) {
         HttpURLConnection connection = null;
 
         try {
@@ -142,10 +206,22 @@ final class ArrivalsClient {
             }
 
             if (code != 200) {
+                Result failed = new Result(STATUS_ERROR);
+                failed.retryable = code == 500 || code == 502 || code == 503 || code == 504;
+                return failed;
+            }
+
+            if (body == null) {
+                // Respuesta enorme: no es la de la API.
                 return new Result(STATUS_ERROR);
             }
 
             return parse(body, System.currentTimeMillis());
+        } catch (IOException error) {
+            // Sin red, DNS, conexion cortada, tiempo agotado: suele pasar solo.
+            Result failed = new Result(STATUS_ERROR);
+            failed.retryable = true;
+            return failed;
         } catch (Exception error) {
             return new Result(STATUS_ERROR);
         } finally {
@@ -155,23 +231,29 @@ final class ArrivalsClient {
         }
     }
 
-    private static String readBody(HttpURLConnection connection, int code) throws Exception {
-        StringBuilder body = new StringBuilder();
-        java.io.InputStream stream =
-            code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+    /**
+     * Lee el cuerpo como mucho {@link #MAX_BODY_BYTES}. Devuelve null si lo
+     * supera, para no cargar en memoria (ni colgarse con) una respuesta enorme.
+     */
+    private static String readBody(HttpURLConnection connection, int code) throws IOException {
+        InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
 
         if (stream == null) {
             return "";
         }
 
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                body.append(line).append('\n');
+        try (InputStream input = stream) {
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                if (body.size() + read > MAX_BODY_BYTES) {
+                    return null;
+                }
+                body.write(buffer, 0, read);
             }
+            return body.toString("UTF-8");
         }
-
-        return body.toString();
     }
 
     static boolean looksLikeChallenge(String body) {
@@ -211,7 +293,7 @@ final class ArrivalsClient {
             }
 
             String lineId = row.optString("lineCode", "").trim();
-            if (lineId.isEmpty()) {
+            if (lineId.isEmpty() || !LINE_CODE_PATTERN.matcher(lineId).matches()) {
                 continue;
             }
 
@@ -220,6 +302,11 @@ final class ArrivalsClient {
                 expectedAt = parseInstant(row.optString("aimedArrival", ""));
             }
             if (expectedAt < 0) {
+                continue;
+            }
+
+            // Datos absurdos: demasiado lejos en el futuro o ya pasados hace rato.
+            if (expectedAt - observedAt > MAX_FUTURE_MS || observedAt - expectedAt > MAX_PAST_MS) {
                 continue;
             }
 
@@ -278,35 +365,66 @@ final class ArrivalsClient {
      * ISO-8601 a epoch ms, o -1 si no se entiende.
      *
      * La fuente manda `expectedArrival` con huso ("...+02:00") y `aimedArrival`
-     * sin el. `SimpleDateFormat` con "Z" no acepta los dos puntos del huso, asi
-     * que se quitan antes; sin huso se interpreta en la zona del dispositivo,
-     * que para esta app es la de Salamanca.
+     * sin el, y JavaScript acepta fracciones de segundo ("...:00.123") y la hora
+     * sin segundos; aqui tambien. Se acepta "Z", "+hh:mm", "+hhmm" y "+hh". Sin
+     * huso se interpreta en Europe/Madrid, NO en la zona del dispositivo (un
+     * movil con otra zona veria las paradas desplazadas). Sin `java.time`
+     * (minSdk 24): `SimpleDateFormat` con la zona puesta a mano, y sin
+     * `Z` en el patron, que no traga los dos puntos del huso.
      */
-    private static long parseInstant(String value) {
+    static long parseInstant(String value) {
         if (value == null || value.isEmpty()) {
             return -1;
         }
 
-        String normalized = value.trim();
-        boolean zoned = normalized.length() > 6
-            && (normalized.charAt(normalized.length() - 6) == '+'
-                || normalized.charAt(normalized.length() - 6) == '-')
-            && normalized.charAt(normalized.length() - 3) == ':';
+        Matcher matcher = INSTANT_PATTERN.matcher(value.trim());
+        if (!matcher.matches()) {
+            return -1;
+        }
 
-        String pattern;
-        if (normalized.endsWith("Z")) {
-            normalized = normalized.substring(0, normalized.length() - 1) + "+0000";
-            pattern = "yyyy-MM-dd'T'HH:mm:ssZ";
-        } else if (zoned) {
-            normalized = normalized.substring(0, normalized.length() - 3)
-                + normalized.substring(normalized.length() - 2);
-            pattern = "yyyy-MM-dd'T'HH:mm:ssZ";
+        String seconds = matcher.group(4) != null ? matcher.group(4) : "00";
+        String local = matcher.group(1) + "T" + matcher.group(2) + ":" + matcher.group(3) + ":" + seconds;
+
+        // La fraccion de segundo cuenta, igual que en la web: los tres primeros
+        // digitos son los milisegundos (con ceros a la derecha si hay menos) y el
+        // resto se ignora. Sin ella, 7,505 min se quedaba en 7,49 y salia 7.
+        long millis = 0;
+        String fraction = matcher.group(5);
+        if (fraction != null) {
+            String ms = fraction.length() >= 3 ? fraction.substring(0, 3) : (fraction + "00").substring(0, 3);
+            millis = Long.parseLong(ms);
+        }
+
+        TimeZone zone;
+        String offset = matcher.group(6);
+        if (offset == null) {
+            zone = TimeZone.getTimeZone(SOURCE_TIME_ZONE);
+        } else if (offset.equals("Z")) {
+            zone = TimeZone.getTimeZone("UTC");
         } else {
-            pattern = "yyyy-MM-dd'T'HH:mm:ss";
+            String digits = offset.substring(1).replace(":", "");
+            String hours = digits.substring(0, 2);
+            String minutes = digits.length() > 2 ? digits.substring(2, 4) : "00";
+            if (Integer.parseInt(hours) > 14 || Integer.parseInt(minutes) > 59) {
+                return -1;
+            }
+            zone = TimeZone.getTimeZone("GMT" + offset.charAt(0) + hours + ":" + minutes);
         }
 
         try {
-            return new SimpleDateFormat(pattern, Locale.US).parse(normalized).getTime();
+            // Los campos se validan en estricto y en UTC (sin cambios de hora):
+            // asi se rechaza el 30 de febrero o las 24:00. Luego se lee en la
+            // zona de verdad en modo permisivo, porque en estricto la hora que no
+            // existe al adelantar el reloj (02:xx del ultimo domingo de marzo)
+            // daria error; la web la lee como 03:xx y aqui se hace igual.
+            SimpleDateFormat strict = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+            strict.setTimeZone(TimeZone.getTimeZone("UTC"));
+            strict.setLenient(false);
+            strict.parse(local);
+
+            SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+            format.setTimeZone(zone);
+            return format.parse(local).getTime() + millis;
         } catch (ParseException error) {
             return -1;
         }

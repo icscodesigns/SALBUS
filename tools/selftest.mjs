@@ -17,6 +17,12 @@ import { promisify } from 'node:util'
 const run = promisify(execFile)
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+// Los fuentes se leen con saltos de línea normalizados: con core.autocrlf=true
+// en Windows llegan con CRLF y las comprobaciones por texto buscan '\n'.
+async function readSource(file) {
+  return (await fs.readFile(file, 'utf8')).replace(/\r\n/g, '\n')
+}
+
 const projectRoot = path.resolve(__dirname, '..')
 
 let passed = 0
@@ -87,6 +93,7 @@ async function main() {
     'traffic-cuts.ts',
     'gtfs-feed.ts',
     'map-layers.ts',
+    'operator-live-parse.ts',
   ])
 
   const { parseStopFeed } = await import(pathToUrl(path.join(build, 'arrival-parser.js')))
@@ -111,6 +118,23 @@ async function main() {
       'ordena por tiempo restante',
       feed.arrivals.map((item) => item.minutesUntil).join() === '4,12,28',
     )
+  }
+
+  {
+    // Caso real medido el 2026-12-03 (parada 41, línea 11): la fuente da la hora
+    // con milisegundos y faltan 7,505 min. Sin la fracción quedaban 7,49 → 7.
+    const expectedArrival = '2026-12-03T08:55:37.808Z'
+    const observedAt = Date.parse(expectedArrival) - 7.505 * 60_000
+    const feedFor = (value) => parseStopFeed('41', buildPayload([{ ...siriRow('11', 0), expectedArrival: value }]), observedAt)
+    const feed = feedFor(expectedArrival)
+    check('la fracción de segundo cuenta: a 7,505 min se muestran 8',
+      feed.arrivals[0]?.minutesUntil === 8 && feed.arrivals[0]?.estimatedClock === '09:55',
+      JSON.stringify(feed.arrivals[0]))
+    check('la fracción se lee como milisegundos: «.8» son 800 ms y más de 3 dígitos se ignoran',
+      feedFor('2026-12-03T08:55:37.8Z').arrivals[0]?.minutesUntil === 8
+        && feedFor('2026-12-03T08:55:37.80899Z').arrivals[0]?.minutesUntil === 8
+        && feedFor('2026-12-03T08:55:37,808Z').arrivals[0]?.minutesUntil === 8
+        && feedFor('2026-12-03T08:55:37Z').arrivals[0]?.minutesUntil === 7)
   }
 
   {
@@ -206,6 +230,121 @@ async function main() {
       JSON.stringify(feed.arrivals))
   }
 
+  {
+    // `aimedArrival` llega SIN huso y es hora local de Salamanca. Debe leerse
+    // como Europe/Madrid pase lo que pase con la zona del proceso: el mismo
+    // resultado con TZ=UTC, Europe/Madrid o America/New_York.
+    const aimedOnly = (lineCode, aimed) => ({ lineCode, aimedArrival: aimed, vehicleId: `v-${lineCode}` })
+
+    const summer = parseStopFeed('103', buildPayload([aimedOnly('4', '2026-09-19T12:04:00')]), NOW)
+    check('aimedArrival sin huso se lee como hora de Madrid (verano)',
+      summer.status === 'ok' && summer.arrivals[0].minutesUntil === 4 && summer.arrivals[0].estimatedClock === '12:04',
+      JSON.stringify(summer.arrivals))
+
+    const winterNow = Date.parse('2026-01-15T12:00:00+01:00')
+    const winter = parseStopFeed('103', buildPayload([aimedOnly('4', '2026-01-15T12:07:00')]), winterNow)
+    check('aimedArrival sin huso se lee como hora de Madrid (invierno)',
+      winter.status === 'ok' && winter.arrivals[0].minutesUntil === 7 && winter.arrivals[0].estimatedClock === '12:07',
+      JSON.stringify(winter.arrivals))
+
+    // Cambio de hora de primavera: a las 02:00 CET se pasa a las 03:00 CEST.
+    const springNow = Date.parse('2026-03-29T01:50:00+01:00')
+    const spring = parseStopFeed('103', buildPayload([aimedOnly('4', '2026-03-29T03:05:00')]), springNow)
+    check('aimedArrival cruza bien el cambio de hora de primavera',
+      spring.status === 'ok' && spring.arrivals[0].minutesUntil === 15 && spring.arrivals[0].estimatedClock === '03:05',
+      JSON.stringify(spring.arrivals))
+
+    // Cambio de hora de otoño: a las 03:00 CEST se vuelve a las 02:00 CET.
+    const autumnNow = Date.parse('2026-10-25T01:50:00+02:00')
+    const autumn = parseStopFeed('103', buildPayload([aimedOnly('4', '2026-10-25T02:05:00')]), autumnNow)
+    check('aimedArrival cruza bien el cambio de hora de otoño',
+      autumn.status === 'ok' && autumn.arrivals[0].estimatedClock === '02:05'
+        && autumn.arrivals[0].minutesUntil >= 0 && autumn.arrivals[0].minutesUntil <= 75,
+      JSON.stringify(autumn.arrivals))
+
+    // Con huso explicito manda el huso, no la zona de Madrid.
+    const explicit = parseStopFeed('103', buildPayload([
+      { lineCode: '4', expectedArrival: '2026-09-19T10:04:00Z', vehicleId: 'v' },
+    ]), NOW)
+    check('una hora con huso explícito se respeta',
+      explicit.arrivals[0].minutesUntil === 4, JSON.stringify(explicit.arrivals))
+
+    // La hora que se pinta es la de Madrid aunque el proceso este en otra zona.
+    const utcRow = parseStopFeed('103', buildPayload([
+      { lineCode: '4', expectedArrival: '2026-01-15T11:07:00Z', vehicleId: 'v' },
+    ]), winterNow)
+    check('formatClock pinta la hora de Madrid, no la del dispositivo',
+      utcRow.arrivals[0].estimatedClock === '12:07', utcRow.arrivals[0]?.estimatedClock)
+  }
+
+  {
+    // Filas absurdas: a mas de 6 h por delante o a mas de 30 min por detras no
+    // son un paso real. Y un codigo de linea que no es un texto corto, tampoco.
+    const body = buildPayload([
+      siriRow('1', 300),
+      siriRow('2', 361),
+      siriRow('3', -10),
+      siriRow('5', -45),
+      siriRow('ABCDEFGHIJKL', 5),
+      siriRow('<script>', 5),
+      siriRow('N1', 6),
+    ])
+    const feed = parseStopFeed('103', body, NOW)
+    const lines = feed.arrivals.map((item) => item.lineId).sort().join()
+    check('descarta horas absurdas y códigos de línea disparatados',
+      feed.status === 'ok' && lines === '1,3,N1', lines)
+    check('un paso reciente (hace minutos) se conserva como "llegando"',
+      feed.arrivals.find((item) => item.lineId === '3')?.status === 'arriving')
+  }
+
+  {
+    const body = buildPayload([siriRow('2', 400)])
+    const feed = parseStopFeed('103', body, NOW)
+    check('si todas las filas son absurdas la parada queda sin servicio, no en error',
+      feed.status === 'empty', feed.status)
+  }
+
+  {
+    // Reintento y conservacion del ultimo dato ante un fallo transitorio: se
+    // comprueba sobre el codigo fuente, igual que el cupo de la seccion 6 bis.
+    const arrivalsSource = await readSource(
+      path.join(projectRoot, 'src', 'services', 'arrivals.ts'))
+
+    check('se reintenta UNA vez ante red, timeout o 5xx',
+      /const TRANSIENT_HTTP_STATUS = new Set\(\[500, 502, 503, 504\]\)/.test(arrivalsSource)
+        && /const TRANSIENT_RETRY_DELAY_MS = 1_?500/.test(arrivalsSource)
+        && /if \(attempt\.transient && !signal\?\.aborted\) \{\s*await delay\(TRANSIENT_RETRY_DELAY_MS\)/
+          .test(arrivalsSource)
+        && (arrivalsSource.match(/attemptStopFeed\(stopId, signal\)/g) ?? []).length === 2)
+    check('el reintento gasta una ficha del cupo y respeta la penalización',
+      /Date\.now\(\) >= penaltyUntil[\s\S]{0,200}tokens = Math\.max\(0, tokens - 1\)/.test(arrivalsSource))
+    check('no se reintenta un 429, un 403, un 400 ni el muro de verificación',
+      /status === 429[\s\S]{0,300}transient: false/.test(arrivalsSource)
+        && /looksLikeChallenge\(body\)[\s\S]{0,400}transient: false/.test(arrivalsSource)
+        && /status === 403[\s\S]{0,300}transient: false/.test(arrivalsSource)
+        && /status === 400[\s\S]{0,200}transient: false/.test(arrivalsSource))
+    check('el navegador pide con timeout de 12 s combinado con la señal del llamante, sin AbortSignal.any',
+      /const HTTP_TIMEOUT_MS = 12_?000/.test(arrivalsSource)
+        && arrivalsSource.includes('new AbortController()')
+        && arrivalsSource.includes("signal?.addEventListener('abort', onCallerAbort")
+        && !/AbortSignal\.any\(/.test(arrivalsSource))
+    check('un corte transitorio conserva el último dato bueno de hace menos de 3 minutos',
+      /const STALE_ON_ERROR_MAX_AGE_MS = 180_?000/.test(arrivalsSource)
+        && /feed\.status === 'error' &&\s*transientErrors\.has\(feed\)/.test(arrivalsSource)
+        && arrivalsSource.includes("staleCause: 'network'")
+        && arrivalsSource.includes('Sin conexion momentanea con la fuente; se muestra el ultimo dato.'))
+    check('un error 400 de la API no conserva la caché',
+      /status === 400[\s\S]{0,200}transient: false/.test(arrivalsSource)
+        && !/transientErrors\.add\(feed\)/.test(arrivalsSource))
+
+    // La interfaz no puede decir "limitando" cuando fue un corte de red.
+    const uiSource = await readSource(path.join(projectRoot, 'src', 'ui.ts'))
+    const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
+    check('la interfaz distingue el corte de red de la saturación de la fuente',
+      (uiSource.match(/staleCause === 'network'/g) ?? []).length >= 2
+        && /staleCause === 'network'\s*\?\s*'Sin conexión momentánea con la fuente/.test(mainSource))
+  }
+
   section('2 · Red oficial')
 
   const network = JSON.parse(await fs.readFile(path.join(projectRoot, 'public', 'data', 'network.json'), 'utf8'))
@@ -288,13 +427,12 @@ async function main() {
   const mono = await fs.readFile(path.join(projectRoot, 'public', 'icon-mono.svg'), 'utf8')
   check('el icono de notificación no tiene fondo', !/<rect[^>]*width="24"[^>]*height="24"[^>]*fill="(?!none)/.test(mono))
 
-  const drawable = await fs.readFile(
+  const drawable = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'drawable', 'ic_stat_salbus.xml'),
-    'utf8',
   )
   check('existe el drawable monocromo de Android', drawable.includes('<vector') && drawable.includes('pathData'))
 
-  const css = await fs.readFile(path.join(projectRoot, 'src', 'style.css'), 'utf8')
+  const css = await readSource(path.join(projectRoot, 'src', 'style.css'))
   const splashDuration = css.match(/animation:\s*splash-out[^;]*?([\d.]+)s\s+forwards/)
   check(
     'la animación de carga dura 1 s',
@@ -602,6 +740,58 @@ async function main() {
     check('texto: en vigor no avisa',
       feedApi.scheduleOriginWarning({ kind: 'downloaded', ...nov, downloadedAt: null, lastModified: null }, today) === null)
     check('la URL del feed es una constante https', /^https:\/\//.test(feedApi.GTFS_FEED_URL))
+
+    // Fallos: un corte de red se reintenta a los 30 min; un feed rechazado, a las 6 h.
+    {
+      const failAt = (ageMs, kind) => ({ at: now.getTime() - ageMs, kind })
+      const min = 60_000
+      check('fallo transitorio: espera 30 min y 6 h son constantes distintas',
+        feedApi.RETRY_AFTER_TRANSIENT_MS === 30 * min && feedApi.RETRY_AFTER_FAILURE_MS === 6 * 60 * min)
+      check('fallo transitorio de hace 10 min: se espera',
+        feedApi.downloadDue(null, failAt(10 * min, 'transient'), now).reason === 'waiting-retry')
+      check('fallo transitorio de hace 31 min: ya toca',
+        feedApi.downloadDue(null, failAt(31 * min, 'transient'), now).due === true)
+      check('feed rechazado de hace 31 min: se sigue esperando',
+        feedApi.downloadDue(null, failAt(31 * min, 'rejected'), now).reason === 'waiting-retry')
+      check('feed rechazado de hace 5 h 59 min: se sigue esperando',
+        feedApi.downloadDue(null, failAt(359 * min, 'rejected'), now).due === false)
+      check('feed rechazado de hace más de 6 h: ya toca',
+        feedApi.downloadDue(null, failAt(361 * min, 'rejected'), now).due === true)
+      check('compatibilidad: el número de versiones anteriores cuenta como rechazo (6 h)',
+        feedApi.downloadDue(null, now.getTime() - 60 * min, now).reason === 'waiting-retry'
+          && feedApi.downloadDue(null, now.getTime() - 7 * 60 * min, now).due === true)
+      check('un fallo con la hora en el futuro no bloquea',
+        feedApi.downloadDue(null, { at: now.getTime() + 3_600_000, kind: 'rejected' }, now).due === true)
+      check('lo guardado: el número viejo se lee como rechazo',
+        JSON.stringify(feedApi.parseStoredFailure('1731837600000')) === JSON.stringify({ at: 1731837600000, kind: 'rejected' }))
+      check('lo guardado: el JSON nuevo conserva el tipo',
+        JSON.stringify(feedApi.parseStoredFailure('{"at":1731837600000,"kind":"transient"}'))
+          === JSON.stringify({ at: 1731837600000, kind: 'transient' }))
+      check('lo guardado: basura, tipo desconocido o vacío se ignoran',
+        feedApi.parseStoredFailure(null) === null
+          && feedApi.parseStoredFailure('') === null
+          && feedApi.parseStoredFailure('0') === null
+          && feedApi.parseStoredFailure('{esto no es json') === null
+          && feedApi.parseStoredFailure('{"at":5,"kind":"raro"}') === null
+          && feedApi.parseStoredFailure('{"at":"ayer","kind":"transient"}') === null)
+      check('reintento inmediato a los pocos segundos y tiempo máximo del fetch',
+        feedApi.IMMEDIATE_RETRY_DELAY_MS >= 2_000 && feedApi.IMMEDIATE_RETRY_DELAY_MS <= 5_000
+          && feedApi.FETCH_TIMEOUT_MS === 60_000)
+
+      // Firma de zip: HTML con un 200 no llega a JSZip.
+      const enc = (text) => new TextEncoder().encode(text)
+      check('firma zip: un zip de verdad la tiene',
+        feedApi.hasZipSignature(new Uint8Array(await new JSZip().file('a.txt', 'hola').generateAsync({ type: 'uint8array' }))))
+      check('firma zip: HTML, vacío o corto no valen',
+        !feedApi.hasZipSignature(enc('<!doctype html><html>'))
+          && !feedApi.hasZipSignature(new Uint8Array(0))
+          && !feedApi.hasZipSignature(new Uint8Array([0x50, 0x4b, 0x03])))
+
+      const feedSource = await readSource(path.join(projectRoot, 'src', 'services', 'gtfs-feed.ts'))
+      check('gtfs-feed: la descarga comprueba la firma antes de JSZip y reintenta una vez',
+        /hasZipSignature\(bytes\)/.test(feedSource) && /IMMEDIATE_RETRY_DELAY_MS/.test(feedSource)
+          && /AbortController/.test(feedSource))
+    }
   } finally {
     await server.close()
   }
@@ -639,8 +829,8 @@ async function main() {
   section('6 bis · Cupo de consultas a la fuente')
 
   {
-    const arrivalsSource = await fs.readFile(
-      path.join(projectRoot, 'src', 'services', 'arrivals.ts'), 'utf8')
+    const arrivalsSource = await readSource(
+      path.join(projectRoot, 'src', 'services', 'arrivals.ts'))
 
     const constant = (name) => {
       const match = new RegExp('const ' + name + ' = ([0-9_]+)').exec(arrivalsSource)
@@ -704,9 +894,8 @@ async function main() {
   // las dos se separan, la app compara su versionCode contra otro numero y el
   // canal falla EN SILENCIO: o se ofrece una actualizacion ya instalada, o no
   // se ofrece ninguna nunca.
-  const gradle = await fs.readFile(
+  const gradle = await readSource(
     path.join(projectRoot, 'android', 'app', 'build.gradle'),
-    'utf8',
   )
 
   check('Gradle declara la misma base de versionCode que tools/version.mjs',
@@ -819,23 +1008,23 @@ async function main() {
       isUpdateMandatory(since, since + 10 * DAY) === true)
     check('sin fecha, o con el reloj atrasado, nunca obliga',
       isUpdateMandatory(null, Date.now()) === false && isUpdateMandatory(since, since - DAY) === false)
-    const viewsSrc = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
-    const mainSrc = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+    const viewsSrc = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    const mainSrc = await readSource(path.join(projectRoot, 'src', 'main.ts'))
     check('obligatoria: sin X ni «Ahora no», y la accion de posponer no hace nada',
       viewsSrc.includes('const closable = !busy && !mandatory')
         && viewsSrc.includes("(update.dismissed && !mandatory)")
         && /case 'dismiss-update':\s*\/\/[^\n]*\n\s*if \(state\.update\.mandatory\) \{\s*return/.test(mainSrc))
   }
 
-  const latestOnly = await fs.readFile(
-    path.join(projectRoot, 'src', 'services', 'updates.ts'), 'utf8')
+  const latestOnly = await readSource(
+    path.join(projectRoot, 'src', 'services', 'updates.ts'))
   check('siempre se consulta la ultima release, no la siguiente',
     latestOnly.includes('/releases/latest') && !latestOnly.includes('releases?page'))
   // Tour: una sola vez por persona, con una clave que no depende de la version.
   {
-    const stateSrc = await fs.readFile(path.join(projectRoot, 'src', 'state.ts'), 'utf8')
-    const viewsSrc = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
-    const igSrc = await fs.readFile(path.join(projectRoot, 'src', 'infographics.ts'), 'utf8')
+    const stateSrc = await readSource(path.join(projectRoot, 'src', 'state.ts'))
+    const viewsSrc = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    const igSrc = await readSource(path.join(projectRoot, 'src', 'infographics.ts'))
     check('el tour se abre solo si no se ha visto nunca, sin mirar la version',
       stateSrc.includes("tourSeen: 'salbus.tourSeen'")
         && stateSrc.includes('tour: { open: !readTourSeen(), step: 0 }')
@@ -862,7 +1051,7 @@ async function main() {
   check('la comprobacion retiene las releases de menos de seis horas',
     /isNewer\(release, installed\.versionCode\)[\s\S]{0,400}if \(!options\.manual && !isReleaseMature\(release\)\) \{\s*return \{ status: 'current'/.test(latestOnly))
   {
-    const mainSrc = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+    const mainSrc = await readSource(path.join(projectRoot, 'src', 'main.ts'))
     check('la busqueda manual de Ajustes se salta las seis horas; la automatica no',
       /async function checkUpdateManually[\s\S]{0,300}checkForUpdate\(\{ manual: true \}\)/.test(mainSrc)
         && (mainSrc.match(/checkForUpdate\(\)/g) ?? []).length === 2)
@@ -878,31 +1067,28 @@ async function main() {
   check('una etiqueta con nombre de dos cifras se lee igual',
     parseTag('v5.1-b1021')?.versionName === '5.1')
 
-  const mainSourceForUpdates = await fs.readFile(
-    path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+  const mainSourceForUpdates = await readSource(
+    path.join(projectRoot, 'src', 'main.ts'))
 
   // El plugin nativo y el permiso son la otra mitad: sin ellos la app
   // detectaria la actualizacion pero no podria instalarla.
-  const manifest = await fs.readFile(
+  const manifest = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
-    'utf8',
   )
   check('el manifiesto pide REQUEST_INSTALL_PACKAGES',
     manifest.includes('android.permission.REQUEST_INSTALL_PACKAGES'))
   check('el manifiesto declara el FileProvider que expone la APK',
     manifest.includes('.fileprovider'))
 
-  const filePaths = await fs.readFile(
+  const filePaths = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'xml', 'file_paths.xml'),
-    'utf8',
   )
   check('el FileProvider cubre la cache, que es donde se descarga la APK',
     filePaths.includes('cache-path'))
 
-  const mainActivity = await fs.readFile(
+  const mainActivity = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
       'salbus', 'MainActivity.java'),
-    'utf8',
   )
   check('UpdaterPlugin esta registrado en MainActivity',
     mainActivity.includes('registerPlugin(UpdaterPlugin.class)'))
@@ -910,13 +1096,12 @@ async function main() {
   // La version instalada la dice el SISTEMA, no el numero incrustado en el
   // bundle: ese numero se congela si la WebView sirve una copia vieja de la
   // pagina, y con el la app se ofrecia a si misma lo que acababa de instalar.
-  const updater = await fs.readFile(
+  const updater = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
       'salbus', 'UpdaterPlugin.java'),
-    'utf8',
   )
-  const updatesSource = await fs.readFile(
-    path.join(projectRoot, 'src', 'services', 'updates.ts'), 'utf8')
+  const updatesSource = await readSource(
+    path.join(projectRoot, 'src', 'services', 'updates.ts'))
 
   check('la version instalada se lee del sistema, no del bundle',
     updater.includes('public void currentVersion(PluginCall call)')
@@ -937,8 +1122,8 @@ async function main() {
   // al volver, solo puede mirar que version hay. Sin dejar anotado que se
   // intento, una instalacion que no cuaja vuelve a ofrecerse en silencio, una y
   // otra vez: es asi como se llega a un bucle sin explicacion.
-  const stateSourceForUpdates = await fs.readFile(
-    path.join(projectRoot, 'src', 'state.ts'), 'utf8')
+  const stateSourceForUpdates = await readSource(
+    path.join(projectRoot, 'src', 'state.ts'))
 
   check('queda anotado que compilacion se mando instalar',
     stateSourceForUpdates.includes('export function writeInstallAttempt(')
@@ -994,8 +1179,8 @@ async function main() {
   check('el nombre de la app es SALBUS en todas partes',
     pkg.name === 'salbus'
       && capacitorConfig.includes("appName: 'SALBUS'")
-      && (await fs.readFile(path.join(projectRoot, 'android', 'app', 'src', 'main', 'res',
-        'values', 'strings.xml'), 'utf8')).includes('<string name="app_name">SALBUS</string>'))
+      && (await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'res',
+        'values', 'strings.xml'))).includes('<string name="app_name">SALBUS</string>'))
 
   // Perder la clave de firma rompe el canal para siempre; publicarla es peor.
   const ignored = await fs.readFile(path.join(projectRoot, '.gitignore'), 'utf8')
@@ -1008,7 +1193,7 @@ async function main() {
 
   section('8 · Segundo plano y notificaciones')
 
-  const style = await fs.readFile(path.join(projectRoot, 'src', 'style.css'), 'utf8')
+  const style = await readSource(path.join(projectRoot, 'src', 'style.css'))
   const zIndexOf = (selector) => {
     const block = new RegExp(`\\${selector}\\s*\\{[^}]*\\}`).exec(style)?.[0] ?? ''
     return Number(/z-index:\s*(\d+)/.exec(block)?.[1] ?? 0)
@@ -1020,10 +1205,9 @@ async function main() {
     zIndexOf('.sheet') > zIndexOf('.modal') && zIndexOf('.sheet-backdrop') > zIndexOf('.modal-backdrop'),
     `hoja ${zIndexOf('.sheet')} · ficha ${zIndexOf('.modal')}`)
 
-  const service = await fs.readFile(
+  const service = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
       'salbus', 'BusTrackingService.java'),
-    'utf8',
   )
 
   // El aviso se queda en linea + tiempo (titulo) y direccion + hora (cuerpo).
@@ -1034,7 +1218,7 @@ async function main() {
   check('el aviso lleva la hora de actualizacion en hh:mm',
     service.includes('new SimpleDateFormat("HH:mm"'))
 
-  const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+  const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
 
   // El servicio ya publica su aviso de "completado": publicar otro desde la web
   // dejaba dos notificaciones identicas cada vez que pasaba el autobus.
@@ -1051,8 +1235,8 @@ async function main() {
       && /async function collectNativeTrackingChanges\(\)[\s\S]*?applyFinishedTrackings\(\)[\s\S]*?BusTracking\.takeRenewed\(\)/.test(mainSource)
       && /async function restoreTrackingService\(\)[\s\S]*?collectNativeTrackingChanges\(\)[\s\S]*?await syncTrackingService\(\)/.test(mainSource)
       && /visibilitychange[\s\S]*?reconcileNativeTrackings\(\)/.test(mainSource))
-  const notificationsSource = await fs.readFile(
-    path.join(projectRoot, 'src', 'services', 'notifications.ts'), 'utf8')
+  const notificationsSource = await readSource(
+    path.join(projectRoot, 'src', 'services', 'notifications.ts'))
   check('la notificacion de aviso completado de la web caduca a los 30 minutos',
     /COMPLETED_ALERT_TTL_MS = 30 \* 60 \* 1000/.test(notificationsSource)
       && notificationsSource.includes('rememberCompletedAlert(id)')
@@ -1075,8 +1259,8 @@ async function main() {
   // La deteccion nativa es un porte a mano de src/services/punctuality.ts: si
   // los numeros dejan de coincidir, la misma parada mediria distinto segun
   // quien la estuviera observando.
-  const punctuality = await fs.readFile(
-    path.join(projectRoot, 'src', 'services', 'punctuality.ts'), 'utf8')
+  const punctuality = await readSource(
+    path.join(projectRoot, 'src', 'services', 'punctuality.ts'))
   const constantOf = (source, name, pattern) => Number(pattern.exec(source)?.[1] ?? -1)
 
   check('el servicio se arma con los mismos minutos que la web',
@@ -1099,10 +1283,9 @@ async function main() {
 
   // Entre franja y franja el servicio se apaga: un servicio dataSync tiene un
   // tope diario de horas en Android 15, y esperar despierto lo agotaria.
-  const receiver = await fs.readFile(
+  const receiver = await readSource(
     path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
       'salbus', 'BusTrackingReceiver.java'),
-    'utf8',
   )
   check('el servicio se apaga entre franjas en lugar de esperar despierto',
     service.includes('stopForeground(Service.STOP_FOREGROUND_REMOVE)')
@@ -1120,10 +1303,9 @@ async function main() {
   // "Siguiente bus": el aviso completado se borra para no ocupar hueco, y solo
   // sigue si se pulsa el boton de su notificacion final.
   {
-    const plugin = await fs.readFile(
+    const plugin = await readSource(
       path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
         'salbus', 'BusTrackingPlugin.java'),
-      'utf8',
     )
     const finishBody = /private void finish\(Job job, int slot\) \{[\s\S]*?\n    \}/.exec(service)?.[0] ?? ''
 
@@ -1383,9 +1565,9 @@ async function main() {
 
   // La pestana es experimental: apagada no puede existir ni dejar rastro.
   {
-    const stateSource = await fs.readFile(path.join(projectRoot, 'src', 'state.ts'), 'utf8')
-    const viewsSource = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
-    const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+    const stateSource = await readSource(path.join(projectRoot, 'src', 'state.ts'))
+    const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
 
     check('la pestana Mapas viene apagada de fabrica',
       /experimentalMaps: false/.test(stateSource))
@@ -1420,7 +1602,7 @@ async function main() {
       /function renderTrafico\(\)[\s\S]{0,400}renderTrafficCutsSection\(\)/.test(viewsSource)
         && /if \(!ROUTE_PLANNER_ENABLED\) \{\s*return `\$\{header\}\$\{renderLegalNotice\(\)\}\$\{renderLineInfo\(\)\}`/.test(viewsSource))
     check('"Ver detalle" de los cortes lleva a la pestana Trafico',
-      (await fs.readFile(path.join(projectRoot, 'src', 'traffic-view.ts'), 'utf8'))
+      (await readSource(path.join(projectRoot, 'src', 'traffic-view.ts')))
         .includes('data-tab="trafico">Ver detalle'))
     check('al salir de la pestana se suelta el mapa y la ubicacion',
       mainSource.includes('function closeMaps()')
@@ -1617,7 +1799,7 @@ async function main() {
     // No puede cargarse al arrancar: son cien mil nodos por una funcion en
     // pruebas. Se pide al entrar en "Rutas".
     {
-      const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+      const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
       check('el callejero se carga solo al abrir "Como llegar"',
         mainSource.includes("if (tab === 'info' && state.info.section === 'llegar' && state.settings.experimentalMaps) {")
           && mainSource.includes('void loadStreetGraph()')
@@ -1628,10 +1810,10 @@ async function main() {
   section('11 · Ritmo, límites y puntualidad')
 
   {
-    const stateSource = await fs.readFile(path.join(projectRoot, 'src', 'state.ts'), 'utf8')
-    const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
-    const viewsSource = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
-    const uiSource = await fs.readFile(path.join(projectRoot, 'src', 'ui.ts'), 'utf8')
+    const stateSource = await readSource(path.join(projectRoot, 'src', 'state.ts'))
+    const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
+    const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    const uiSource = await readSource(path.join(projectRoot, 'src', 'ui.ts'))
 
     // Un solo aviso: dos se quitaban el turno en una cola que solo admite una
     // peticion cada dos segundos. Crear otro sustituye al que hubiera.
@@ -1783,7 +1965,7 @@ async function main() {
     // la hoja de estilo y main.ts tienen que decir lo mismo o la pantalla se
     // retira a media animacion.
     {
-      const css = await fs.readFile(path.join(projectRoot, 'src', 'style.css'), 'utf8')
+      const css = await readSource(path.join(projectRoot, 'src', 'style.css'))
       check('la animacion de inicio dura 1 s',
         /animation: splash-out 0\.32s ease 1s forwards/.test(css)
           && mainSource.includes('const SPLASH_MS = 1_000')
@@ -1802,9 +1984,9 @@ async function main() {
   section('12 · Por dónde viene el autobús')
 
   {
-    const stateSource = await fs.readFile(path.join(projectRoot, 'src', 'state.ts'), 'utf8')
-    const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
-    const viewsSource = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
+    const stateSource = await readSource(path.join(projectRoot, 'src', 'state.ts'))
+    const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
+    const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
 
     // "Ver por donde viene" ya no es una funcion aparte: el aviso hace las dos
     // cosas. Lo que queda de la modalidad antigua tiene que ser SOLO el codigo
@@ -1949,12 +2131,12 @@ async function main() {
     // La copia portada a Java tiene que decir lo mismo: si se separan, la misma
     // parada cuenta distinto segun si la app esta abierta o cerrada.
     {
-      const service = await fs.readFile(
+      const service = await readSource(
         path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus',
-          'BusTrackingService.java'), 'utf8')
-      const plugin = await fs.readFile(
+          'BusTrackingService.java'))
+      const plugin = await readSource(
         path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus',
-          'BusTrackingPlugin.java'), 'utf8')
+          'BusTrackingPlugin.java'))
 
       const constant = (name) => {
         const match = new RegExp(name + '\\s*=\\s*([0-9_.]+)').exec(service)
@@ -2057,8 +2239,8 @@ async function main() {
     // El sentido: sin el no hay paradas anteriores que mirar, y adivinarlo
     // mandaria a la acera de enfrente.
     {
-      const mainSource = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
-      const viewsSource = await fs.readFile(path.join(projectRoot, 'src', 'views.ts'), 'utf8')
+      const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
+      const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
 
       check('el aviso resuelve su sentido al crearse',
         mainSource.includes('function resolveTrackingDirection(')
@@ -2088,10 +2270,10 @@ async function main() {
       // Seguir al segundo autobus: se elige al crear el aviso, los pasos se
       // siguen detectando con el primero y el que pasa primero solo descuenta.
       {
-        const serviceSource = await fs.readFile(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java',
-          'com', 'icuas', 'salbus', 'BusTrackingService.java'), 'utf8')
-        const pluginSource = await fs.readFile(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java',
-          'com', 'icuas', 'salbus', 'BusTrackingPlugin.java'), 'utf8')
+        const serviceSource = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java',
+          'com', 'icuas', 'salbus', 'BusTrackingService.java'))
+        const pluginSource = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java',
+          'com', 'icuas', 'salbus', 'BusTrackingPlugin.java'))
         check('al crear el aviso se puede elegir el segundo autobús',
           viewsSource.includes('data-action="draft-skip"') && mainSource.includes("if (action === 'draft-skip')"))
         check('la tarjeta enseña el autobús que se sigue, no el primero',
@@ -2113,7 +2295,7 @@ async function main() {
         check('cada opción de autobús dice cuánto le falta',
           viewsSource.includes('º autobús disponible · ${draftBusEta(stopId, selectedLineId, skip)}'))
         check('web y servicio admiten el mismo número de saltos',
-          /export const MAX_TRACKING_SKIP = (\d+)/.exec(await fs.readFile(path.join(projectRoot, 'src', 'state.ts'), 'utf8'))?.[1]
+          /export const MAX_TRACKING_SKIP = (\d+)/.exec(await readSource(path.join(projectRoot, 'src', 'state.ts')))?.[1]
             === /public static final int MAX_SKIP = (\d+);/.exec(serviceSource)?.[1])
         check('«Siguiente bus» vuelve a seguir al próximo',
           serviceSource.includes('String.join(",", job.route), job.directionKey, "0");')
@@ -2149,18 +2331,17 @@ async function main() {
     const androidJava = (file) => path.join(
       projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', file)
 
-    const widgetJava = await fs.readFile(androidJava('FavouritesWidget.java'), 'utf8')
-    const storeJava = await fs.readFile(androidJava('WidgetStore.java'), 'utf8')
-    const widgetInfo = await fs.readFile(
+    const widgetJava = await readSource(androidJava('FavouritesWidget.java'))
+    const storeJava = await readSource(androidJava('WidgetStore.java'))
+    const widgetInfo = await readSource(
       path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'xml',
         'widget_favourites_info.xml'),
-      'utf8',
     )
-    const widgetTs = await fs.readFile(
-      path.join(projectRoot, 'src', 'services', 'widget.ts'), 'utf8')
-    const appManifest = await fs.readFile(
-      path.join(projectRoot, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8')
-    const main = await fs.readFile(path.join(projectRoot, 'src', 'main.ts'), 'utf8')
+    const widgetTs = await readSource(
+      path.join(projectRoot, 'src', 'services', 'widget.ts'))
+    const appManifest = await readSource(
+      path.join(projectRoot, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'))
+    const main = await readSource(path.join(projectRoot, 'src', 'main.ts'))
 
     const number = (source, pattern) => Number(pattern.exec(source)?.[1] ?? -1)
 
@@ -2215,10 +2396,9 @@ async function main() {
 
     // Las paradas se reparten el alto entero: sin el peso en la raíz de la
     // fila volvería el hueco en blanco bajo la última parada.
-    const widgetRow = await fs.readFile(
+    const widgetRow = await readSource(
       path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'layout',
         'widget_favourites_row.xml'),
-      'utf8',
     )
     check('las paradas del widget llenan todo el alto',
       /<FrameLayout[^>]*android:layout_height="0dp"[^>]*android:layout_weight="1"/.test(widgetRow))
@@ -2291,8 +2471,8 @@ async function main() {
     check('admite día y mes sin cero', parseCutDate('1/9/2026') === '2026-09-01')
     check('rechaza un día que no existe', parseCutDate('31/02/2026') === null && parseCutDate('29/02/2026') === null)
     check('acepta el 29 de febrero bisiesto', parseCutDate('29/02/2028') === '2028-02-29')
-    check('rechaza otros formatos y vacíos',
-      parseCutDate('2026-07-14') === null && parseCutDate('') === null
+    check('rechaza formatos desconocidos y vacíos',
+      parseCutDate('14 de julio de 2026') === null && parseCutDate('') === null
         && parseCutDate(undefined) === null && parseCutDate('14/07/26') === null)
 
     // --- Parseo de la muestra real -------------------------------------
@@ -2337,6 +2517,90 @@ async function main() {
       }
     })())
     check('un FeatureCollection vacío es un resultado válido', parseTrafficCuts('{"type":"FeatureCollection","features":[]}').length === 0)
+
+    // Formatos de fecha que la fuente podría adoptar; siempre con día real.
+    check('fecha: yyyy-MM-dd', parseCutDate('2026-07-14') === '2026-07-14')
+    check('fecha: dd-MM-yyyy', parseCutDate('14-07-2026') === '2026-07-14' && parseCutDate('4-7-2026') === '2026-07-04')
+    check('fecha: dd/MM/yyyy con hora, que se ignora',
+      parseCutDate('14/07/2026 08:30') === '2026-07-14' && parseCutDate('14/07/2026 23:59:59') === '2026-07-14')
+    check('fecha: ISO con hora', parseCutDate('2026-07-14T00:00:00') === '2026-07-14')
+    check('fecha: sigue valiendo dd/MM/yyyy', parseCutDate(' 01/03/2026 ') === '2026-03-01')
+    check('fecha: los días imposibles se rechazan en todos los formatos',
+      parseCutDate('2026-02-31') === null && parseCutDate('31-02-2026') === null
+        && parseCutDate('31/02/2026 10:00') === null && parseCutDate('2026-13-01') === null)
+    check('fecha: basura, hora sola o año de dos cifras no valen',
+      parseCutDate('10:30') === null && parseCutDate('14/07/26') === null && parseCutDate('ayer') === null
+        && parseCutDate('') === null && parseCutDate(null) === null && parseCutDate('14/07/2026 25') === null)
+
+    const featureWith = (start, end) => ({
+      type: 'Feature',
+      properties: { ID: '1', Name: 'A', fecha_inicio: start, fecha_fin: end },
+      geometry: { type: 'LineString', coordinates: [[-5.66, 40.97, 0], [-5.65, 40.97, 0]] },
+    })
+    check('un documento con las fechas en otro formato válido se lee entero', (() => {
+      const parsed = parseTrafficCuts(JSON.stringify({
+        type: 'FeatureCollection', features: [featureWith('2026-03-01', '2026-03-05'), featureWith('02-03-2026 00:00', '04-03-2026 23:59')],
+      }))
+      return parsed.length === 2 && parsed[1].start === '2026-03-02' && parsed[1].end === '2026-03-04'
+    })())
+    check('con elementos pero ninguno legible lanza (no se toma por «sin cortes»)', (() => {
+      const unreadable = (features) => {
+        try {
+          parseTrafficCuts(JSON.stringify({ type: 'FeatureCollection', features }))
+          return false
+        } catch {
+          return true
+        }
+      }
+      return unreadable([featureWith('1 de marzo', '5 de marzo'), featureWith('', '')])
+        && unreadable([{ type: 'Feature', properties: {}, geometry: null }])
+        && unreadable([featureWith('10/03/2026', '01/03/2026')])
+    })())
+    check('con un elemento legible entre ilegibles no lanza',
+      parseTrafficCuts(JSON.stringify({
+        type: 'FeatureCollection', features: [featureWith('mal', 'mal'), featureWith('01/03/2026', '02/03/2026')],
+      })).length === 1)
+    {
+      const cutsSource = await readSource(path.join(projectRoot, 'src', 'services', 'traffic-cuts.ts'))
+      check('traffic-cuts: el fetch del navegador tiene tiempo máximo y hay un reintento ante red o 5xx',
+        /AbortController/.test(cutsSource) && /FETCH_TIMEOUT_MS = 15_000/.test(cutsSource)
+          && /RETRY_DELAY_MS = 2_000/.test(cutsSource) && /error\.status >= 500/.test(cutsSource))
+      const viewSource = await readSource(path.join(projectRoot, 'src', 'traffic-view.ts'))
+      // Ante un error no se tocan ni los cortes ni la fecha de la fuente: se
+      // sigue enseñando la última caché buena, con su aviso de fuente parada.
+      const catchBody = /\} catch \{([\s\S]*?)\} finally/.exec(viewSource)?.[1] ?? ''
+      check('traffic-view: un error de descarga conserva la caché y su aviso de fuente antigua',
+        catchBody.includes("phase = 'error'") && !/\b(cuts|fetchedAt|sourceModified)\s*=(?!=)|writeCachedCuts/.test(catchBody)
+          && /isSourceStale\(sourceModified/.test(viewSource))
+
+      // El cliente nativo de llegadas (aviso en segundo plano): no se puede
+      // ejecutar aquí, así que se vigila su código. `java.time` no vale (minSdk 24).
+      const arrivalsJava = await readSource(
+        path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', 'ArrivalsClient.java'))
+      const instantBody = /static long parseInstant\([\s\S]*?\n    \}\n/.exec(arrivalsJava)?.[0] ?? ''
+      check('Java parseInstant: acepta fracciones, segundos opcionales, Z y +hh:mm / +hhmm',
+        /\(\?:\[\.,\]\(\\\\d\+\)\)\?/.test(arrivalsJava) && /\(\?::\(\\\\d\{2\}\)\)\?/.test(arrivalsJava)
+          && /Z\|\[\+-\]\\\\d\{2\}\(\?::\?\\\\d\{2\}\)\?/.test(arrivalsJava))
+      check('Java parseInstant: suma los milisegundos de la fracción (3 primeros dígitos, como la web)',
+        /String fraction = matcher\.group\(5\);/.test(instantBody)
+          && /fraction\.substring\(0, 3\)/.test(instantBody) && /\(fraction \+ "00"\)\.substring\(0, 3\)/.test(instantBody)
+          && /String offset = matcher\.group\(6\);/.test(instantBody)
+          && /return format\.parse\(local\)\.getTime\(\) \+ millis;/.test(instantBody))
+      check('Java parseInstant: sin huso usa Europe/Madrid y no la zona del dispositivo',
+        /SOURCE_TIME_ZONE = "Europe\/Madrid"/.test(arrivalsJava) && /setTimeZone\(zone\)/.test(instantBody)
+          && /TimeZone\.getTimeZone\(SOURCE_TIME_ZONE\)/.test(instantBody))
+      check('Java: sin java.time (minSdk 24)', !/import java\.time|java\.time\./.test(arrivalsJava.replace(/\/\*[\s\S]*?\*\//g, '')))
+      check('Java: un único reintento ante red o 5xx de pasarela, nunca ante 429, 403 ni el muro',
+        /Thread\.sleep\(RETRY_DELAY_MS\)/.test(arrivalsJava) && /RETRY_DELAY_MS = 1500/.test(arrivalsJava)
+          && /code == 500 \|\| code == 502 \|\| code == 503 \|\| code == 504/.test(arrivalsJava)
+          && /catch \(IOException error\)/.test(arrivalsJava)
+          && !/code == 429[^\n]*retryable|code == 403[^\n]*retryable/.test(arrivalsJava)
+          && (arrivalsJava.match(/fetchOnce\(stopId\)/g) ?? []).length === 2)
+      check('Java: descarta horas a más de 6 h o pasadas hace más de 30 min, y limita el cuerpo a 2 MB',
+        /MAX_FUTURE_MS = 6L \* 60 \* 60_000/.test(arrivalsJava) && /MAX_PAST_MS = 30L \* 60_000/.test(arrivalsJava)
+          && /expectedAt - observedAt > MAX_FUTURE_MS \|\| observedAt - expectedAt > MAX_PAST_MS/.test(arrivalsJava)
+          && /MAX_BODY_BYTES = 2 \* 1024 \* 1024/.test(arrivalsJava))
+    }
 
     // --- Activos / próximos / terminados -------------------------------
     const [vazquez, sanFelipe, libreros] = sample
@@ -2765,14 +3029,14 @@ async function main() {
 
     // --- La integración que espera la app ------------------------------
     {
-      const viewSource = await fs.readFile(path.join(projectRoot, 'src', 'traffic-view.ts'), 'utf8')
+      const viewSource = await readSource(path.join(projectRoot, 'src', 'traffic-view.ts'))
       check('traffic-view exporta las cuatro funciones acordadas',
         /export function initTrafficCuts\(onChange: \(\) => void\): void/.test(viewSource)
           && /export function refreshTrafficCuts\(\): void/.test(viewSource)
           && /export function renderTrafficCutsNotice\(\): string/.test(viewSource)
           && /export function renderTrafficCutsSection\(\): string/.test(viewSource))
-      const serviceSource = await fs.readFile(
-        path.join(projectRoot, 'src', 'services', 'traffic-cuts.ts'), 'utf8')
+      const serviceSource = await readSource(
+        path.join(projectRoot, 'src', 'services', 'traffic-cuts.ts'))
       check('en Android la fuente se pide como texto con CapacitorHttp',
         /CapacitorHttp\.get\(\{[\s\S]{0,400}responseType: 'text'/.test(serviceSource))
       check('la descarga nativa devuelve las cabeceras y la fecha de la fuente sale de ellas',
@@ -2781,6 +3045,382 @@ async function main() {
         /readCachedCuts[\s\S]{0,200}try \{[\s\S]*?catch/.test(serviceSource)
           && /writeCachedCuts[\s\S]{0,400}try \{[\s\S]*?catch/.test(serviceSource))
     }
+  }
+
+
+  section('15 · Lectura del GTFS fuera del hilo de la interfaz')
+
+  {
+    // El horario se lee en un Web Worker (schedule.worker.ts); sin Worker (aquí,
+    // en Node) o si este falla, el mismo código corre en el propio hilo. Se
+    // prueba ese código común y que el resto de piezas estén cableadas.
+    const { default: JSZip } = await import('jszip')
+    const parseApi = await import(pathToUrl(path.join(build, 'gtfs-parse.js')))
+    const sched = await import(pathToUrl(path.join(build, 'schedule.js')))
+    const feed = await import(pathToUrl(path.join(build, 'gtfs-feed.js')))
+    const { buildNetwork: buildNet } = await import(pathToUrl(path.join(build, 'network.js')))
+    const network = buildNet(
+      JSON.parse(await fs.readFile(path.join(projectRoot, 'public', 'data', 'network.json'), 'utf8')),
+    )
+    const bundledBytes = await fs.readFile(path.join(projectRoot, 'public', 'data', 'gtfs.zip'))
+    const bundledBuffer = bundledBytes.buffer.slice(bundledBytes.byteOffset, bundledBytes.byteOffset + bundledBytes.byteLength)
+
+    // El resultado compacto: tablas y arrays tipados, ningún objeto por paso.
+    const compact = await parseApi.parseGtfsZip(await JSZip.loadAsync(bundledBytes))
+    check('compacto: los pasos van en arrays tipados',
+      compact.passTrip instanceof Uint32Array && compact.passClock instanceof Uint32Array
+        && compact.stopOffsets instanceof Uint32Array && compact.passTrip.length === compact.passCount,
+      `${compact.passCount} pasos`)
+    check('compacto: los desplazamientos por parada son crecientes y cierran en el total',
+      compact.stopOffsets.length === compact.stopIds.length + 1
+        && compact.stopOffsets[0] === 0
+        && compact.stopOffsets[compact.stopIds.length] === compact.passCount
+        && compact.stopOffsets.every((value, index) => index === 0 || value >= compact.stopOffsets[index - 1]))
+    check('compacto: horas y trayectos apuntan a sus tablas',
+      compact.passClock.every((value) => value < compact.clocks.length)
+        && compact.passTrip.every((value) => value < compact.tripRoute.length)
+        && compact.tripRoute.every((value) => value < compact.routeIds.length)
+        && compact.tripService.every((value) => value < compact.services.length)
+        && compact.clocks.length < 5_000,
+      `${compact.clocks.length} horas distintas`)
+    check('compacto: sus buffers se pueden transferir sin copiar',
+      parseApi.compactTransferables(compact).length === 5
+        && parseApi.compactTransferables(compact).every((buffer) => buffer instanceof ArrayBuffer))
+
+    const direct = sched.buildScheduleDataset(compact, network)
+    const viaLoad = await sched.loadSchedule(network, bundledBuffer)
+    const probeTimes = (dataset) => ['222', '103', '41'].map((stop) =>
+      ['4', '11', '1'].map((line) => dataset.getScheduledTimes(stop, line, 'weekday').join()).join('|')).join('#')
+    check('cargar los bytes da lo mismo que construir desde el compacto',
+      direct.passCount === viaLoad.passCount && probeTimes(direct) === probeTimes(viaLoad)
+        && direct.validFrom === '2026-03-16' && direct.validTo === '2026-03-31')
+    check('loadSchedule acepta ArrayBuffer, Uint8Array y Blob',
+      (await sched.loadSchedule(network, new Uint8Array(bundledBytes))).passCount === direct.passCount
+        && (await sched.loadSchedule(network, new Blob([bundledBytes]))).passCount === direct.passCount)
+
+    // El rango se saca sin leer los pasos por parada.
+    const range = await sched.loadScheduleRange(bundledBuffer)
+    check('el rango del incluido sale del calendario, sin leer los pasos',
+      range?.from === '20260316' && range?.to === '20260331', JSON.stringify(range))
+
+    // Lectura por porciones frente a lectura entera (con comillas): mismo resultado.
+    {
+      const rows = 90_000
+      const header = 'trip_id,arrival_time,departure_time,stop_id,stop_sequence'
+      const makeStopTimes = (newline, quote) => {
+        const lines = [header]
+        for (let index = 0; index < rows; index += 1) {
+          const trip = `t${index % 400}`
+          const hour = String(5 + (index % 20)).padStart(2, '0')
+          const minute = String((index * 7) % 60).padStart(2, '0')
+          lines.push(`${quote ? `"${trip}"` : trip},${hour}:${minute}:00,${hour}:${minute}:00,${100 + (index % 150)},${index % 30}`)
+        }
+        return lines.join(newline) + newline
+      }
+      const makeZip = async (newline, quote) => {
+        const zip = new JSZip()
+        zip.file('routes.txt', ['route_id,route_short_name,route_long_name', 'R1,4,A > B', 'R2,11,C > D'].join(newline) + newline)
+        const trips = ['route_id,service_id,trip_id']
+        for (let index = 0; index < 400; index += 1) {
+          trips.push(`${index % 2 === 0 ? 'R1' : 'R2'},${index % 3 === 0 ? 'DOM' : 'LAB'},t${index}`)
+        }
+        zip.file('trips.txt', trips.join(newline) + newline)
+        zip.file('calendar.txt', ['service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date',
+          'LAB,1,1,1,1,1,0,0,20261115,20261130', 'DOM,0,0,0,0,0,0,1,20261115,20261130'].join(newline) + newline)
+        zip.file('stop_times.txt', makeStopTimes(newline, quote))
+        return zip.generateAsync({ type: 'uint8array' })
+      }
+      const fingerprint = async (newline, quote) => {
+        const dataset = await sched.loadSchedule(null, await makeZip(newline, quote))
+        const parts = [String(dataset.passCount)]
+        for (const stop of ['100', '101', '149', '999']) {
+          for (const line of ['4', '11']) {
+            for (const dayType of ['weekday', 'saturday', 'sunday']) {
+              parts.push(dataset.getScheduledTimes(stop, line, dayType).join(','))
+            }
+          }
+        }
+        return parts.join('|')
+      }
+      const sliced = await fingerprint('\n', false)
+      check('stop_times grande: leído por porciones y de golpe (con comillas) da lo mismo',
+        sliced === await fingerprint('\n', true) && sliced.startsWith(`${rows}|`))
+      check('stop_times grande: con saltos de línea CRLF da lo mismo',
+        sliced === await fingerprint('\r\n', false))
+    }
+
+    // Una entrada que no es un zip falla (no se queda colgada).
+    {
+      let failure = null
+      try {
+        await sched.loadSchedule(network, new Uint8Array([1, 2, 3, 4]))
+      } catch (error) {
+        failure = error
+      }
+      check('un zip corrupto lanza error', failure instanceof Error)
+    }
+
+    // loadBestSchedule: lee solo el feed que va a usar. Se simula el fetch del
+    // incluido y un IndexedDB mínimo en memoria.
+    {
+      const makeFakeIdb = (initial, behaviour = 'ok') => {
+        const data = new Map(Object.entries(initial))
+        const db = {
+          onversionchange: null,
+          close() {},
+          transaction() {
+            const tx = { error: null, oncomplete: null }
+            const done = (request, result) => queueMicrotask(() => {
+              request.result = result
+              queueMicrotask(() => tx.oncomplete?.())
+            })
+            const store = {
+              get(key) { const request = {}; done(request, data.get(key)); return request },
+              put(value, key) { data.set(key, value); const request = {}; done(request, key); return request },
+              clear() { data.clear(); const request = {}; done(request, undefined); return request },
+            }
+            tx.objectStore = () => store
+            return tx
+          },
+        }
+        return {
+          open() {
+            const request = { result: db }
+            if (behaviour === 'ok') {
+              queueMicrotask(() => request.onsuccess?.())
+            } else if (behaviour === 'blocked') {
+              queueMicrotask(() => request.onblocked?.())
+            }
+            // 'hang': no contesta nunca.
+            return request
+          },
+        }
+      }
+      const storedZip = async (from, to) => {
+        const zip = new JSZip()
+        zip.file('routes.txt', 'route_id,route_short_name,route_long_name\nR1,4,A > B\n')
+        zip.file('trips.txt', 'route_id,service_id,trip_id\nR1,LAB,t1\n')
+        zip.file('stop_times.txt', 'trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,07:00:00,07:00:00,222,0\n')
+        zip.file('calendar.txt', `service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nLAB,1,1,1,1,1,0,0,${from},${to}\n`)
+        const bytes = await zip.generateAsync({ type: 'uint8array' })
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      }
+      const downloadedMeta = (validFrom, validTo) => ({ validFrom, validTo, downloadedAt: Date.now(), lastModified: null, size: 1, url: 'x' })
+
+      const realFetch = globalThis.fetch
+      const realIdb = globalThis.indexedDB
+      let fetched = 0
+      globalThis.fetch = async (url) => {
+        fetched += 1
+        return new Response(bundledBytes, { status: String(url).endsWith('gtfs.zip') ? 200 : 404 })
+      }
+      const run = async (initial, now, behaviour = 'ok') => {
+        fetched = 0
+        globalThis.indexedDB = makeFakeIdb(initial, behaviour)
+        const result = await feed.loadBestSchedule(network, now)
+        return { kind: result.origin?.kind, from: result.origin?.validFrom, fetched }
+      }
+
+      try {
+        const zipBuffer = await storedZip('20261115', '20261130')
+        const stored = { meta: downloadedMeta('2026-11-15', '2026-11-30'), zip: zipBuffer }
+
+        let result = await run(stored, new Date(2026, 10, 20, 10))
+        check('arranque: el guardado vigente se usa sin tocar el incluido',
+          result.kind === 'downloaded' && result.fetched === 0, JSON.stringify(result))
+
+        result = await run(stored, new Date(2026, 2, 20, 10))
+        check('arranque: si el incluido cubre hoy y el guardado no, se usa el incluido',
+          result.kind === 'bundled' && result.fetched === 1, JSON.stringify(result))
+
+        result = await run(stored, new Date(2026, 11, 5, 10))
+        check('arranque: ninguno cubre hoy y el guardado termina más tarde: se usa el guardado (el incluido solo se mira)',
+          result.kind === 'downloaded' && result.fetched === 1, JSON.stringify(result))
+
+        result = await run({}, new Date(2026, 2, 20, 10))
+        check('arranque: sin guardado se usa el incluido', result.kind === 'bundled' && result.fetched === 1, JSON.stringify(result))
+
+        result = await run({ meta: downloadedMeta('2026-11-15', '2026-11-30'), zip: new Uint8Array([1, 2, 3]).buffer }, new Date(2026, 10, 20, 10))
+        check('arranque: un guardado roto se descarta y se usa el incluido',
+          result.kind === 'bundled' && result.fetched === 1, JSON.stringify(result))
+
+        // IndexedDB que no contesta o está bloqueado: no cuelga el arranque.
+        const startedAt = Date.now()
+        globalThis.indexedDB = makeFakeIdb({}, 'blocked')
+        check('IndexedDB bloqueado: se lee como «sin feed guardado» al instante',
+          await feed.readStoredMeta() === null && Date.now() - startedAt < 1_000)
+
+        globalThis.indexedDB = makeFakeIdb({}, 'hang')
+        const hangStart = Date.now()
+        const hung = await feed.readStoredMeta()
+        const waited = Date.now() - hangStart
+        check('IndexedDB que no contesta: se rinde por tiempo y no cuelga',
+          hung === null && waited >= feed.IDB_TIMEOUT_MS - 200 && waited < feed.IDB_TIMEOUT_MS + 2_000, `${waited} ms`)
+
+        globalThis.indexedDB = makeFakeIdb({}, 'hang')
+        result = await feed.loadBestSchedule(network, new Date(2026, 2, 20, 10))
+        check('IndexedDB colgado: el arranque sigue con el horario incluido', result.origin?.kind === 'bundled')
+      } finally {
+        globalThis.fetch = realFetch
+        globalThis.indexedDB = realIdb
+      }
+    }
+
+    // Cableado del worker y del almacén.
+    {
+      const scheduleSource = await readSource(path.join(projectRoot, 'src', 'services', 'schedule.ts'))
+      const workerSource = await readSource(path.join(projectRoot, 'src', 'services', 'schedule.worker.ts'))
+      const feedSource = await readSource(path.join(projectRoot, 'src', 'services', 'gtfs-feed.ts'))
+      check('schedule: el worker se crea como módulo con la URL que Vite empaqueta',
+        /new Worker\(new URL\('\.\/schedule\.worker\.ts', import\.meta\.url\), \{ type: 'module' \}\)/.test(scheduleSource))
+      check('schedule: sin Worker, o si falla por sí mismo, se lee en el hilo actual',
+        /typeof Worker === 'undefined'/.test(scheduleSource) && /WorkerUnavailableError/.test(scheduleSource))
+      check('schedule: el worker se termina al acabar y tiene tiempo máximo',
+        /worker\.terminate\(\)/.test(scheduleSource) && /WORKER_TIMEOUT_MS/.test(scheduleSource))
+      check('worker: devuelve los arrays tipados como Transferables',
+        /compactTransferables\(compact\)/.test(workerSource))
+      check('gtfs-feed: la descarga nueva se lee con loadSchedule (worker), no con scheduleFromZip',
+        /loadSchedule\(network, download\.data\)/.test(feedSource) && !/scheduleFromZip/.test(feedSource))
+      check('gtfs-feed: al arrancar se compara por rangos y no se lee el incluido entero antes de elegir',
+        /loadScheduleRange\(/.test(feedSource)
+          && !/const schedule = await loadSchedule\(network, BUNDLED_GTFS_URL\)/.test(feedSource))
+      check('gtfs-feed: abrir IndexedDB tiene onblocked y tiempo máximo',
+        /request\.onblocked/.test(feedSource) && /IDB_TIMEOUT_MS/.test(feedSource))
+    }
+  }
+
+
+  section('16 · Funciones avanzadas (retraso, velocidad, autobuses en directo)')
+
+  {
+    const parser = await import(pathToUrl(path.join(build, 'arrival-parser.js')))
+    const live = await import(pathToUrl(path.join(build, 'operator-live-parse.js')))
+
+    // Retraso: duracion ISO-8601 con signo.
+    check('delay ISO: PT34M -> 34', parser.parseIsoDurationMinutes('PT34M') === 34)
+    check('delay ISO: PT0S -> 0', parser.parseIsoDurationMinutes('PT0S') === 0)
+    check('delay ISO: -PT2M -> -2', parser.parseIsoDurationMinutes('-PT2M') === -2)
+    check('delay ISO: PT1M30S -> 2 (redondeo)', parser.parseIsoDurationMinutes('PT1M30S') === 2)
+    check('delay ISO: -PT1M30S -> -2 (simétrico)', parser.parseIsoDurationMinutes('-PT1M30S') === -2)
+    check('delay ISO: PT1H5M -> 65', parser.parseIsoDurationMinutes('PT1H5M') === 65)
+    check('delay ISO: basura o vacío -> null',
+      parser.parseIsoDurationMinutes('34') === null
+        && parser.parseIsoDurationMinutes('PT') === null
+        && parser.parseIsoDurationMinutes('') === null
+        && parser.parseIsoDurationMinutes(undefined) === null)
+
+    // Retraso: se prefiere la resta de horas; el ISO es el respaldo; >180 se descarta.
+    const t0 = Date.parse('2026-12-05T16:35:00Z')
+    check('retraso: resta prevista − programada manda sobre el campo delay',
+      parser.resolveDelayMinutes(t0 + 34 * 60_000, t0, 'PT41M') === 34)
+    check('retraso: adelanto por resta', parser.resolveDelayMinutes(t0 - 2 * 60_000, t0, undefined) === -2)
+    check('retraso: sin hora programada usa el ISO', parser.resolveDelayMinutes(t0, null, '-PT3M') === -3)
+    check('retraso: más de 180 min se descarta',
+      parser.resolveDelayMinutes(t0 + 200 * 60_000, t0, undefined) === null
+        && parser.resolveDelayMinutes(null, null, 'PT4H') === null)
+
+    // Velocidad: m/s -> km/h.
+    check('velocidad: "12.22" m/s -> 44 km/h', parser.speedToKmh('12.22') === 44)
+    check('velocidad: "0.00" -> 0 (parado)', parser.speedToKmh('0.00') === 0)
+    check('velocidad: negativa, basura o absurda -> null',
+      parser.speedToKmh('-1') === null && parser.speedToKmh('x') === null && parser.speedToKmh('100') === null)
+
+    // Distancia.
+    check('distancia: 640 -> "640 m"', parser.formatDistance(640) === '640 m')
+    check('distancia: 6341 -> "6,3 km"', parser.formatDistance(6341) === '6,3 km')
+    check('distancia: 12000 -> "12 km"', parser.formatDistance(12000) === '12 km')
+    check('distancia: 999 -> "999 m" y 1000 -> "1 km"',
+      parser.formatDistance(999) === '999 m' && parser.formatDistance(1000) === '1 km')
+
+    // Fila real del JSON oficial -> campos opcionales de la llegada.
+    const observedAt = Date.parse('2026-12-05T17:00:00Z')
+    const feed = parseStopFeed('16', JSON.stringify({ data: [{
+      lineCode: '1',
+      lineName: 'Chinchibarra - Buenos Aires',
+      distance: '6341',
+      expectedArrival: '2026-12-05T17:09:00Z',
+      aimedArrival: '2026-12-05T16:35:00Z',
+      vehicleId: '151',
+      bearing: '229',
+      speed: '6.67',
+      longitude: '-5.6763767',
+      latitude: '40.955185',
+      directionName: 'Buenos Aires',
+      delay: 'PT41M',
+    }] }), observedAt)
+    const arrival = feed.arrivals[0]
+    check('llegada: trae distancia, retraso, hora programada y km/h',
+      arrival?.distanceMeters === 6341 && arrival?.delayMinutes === 34
+        && arrival?.aimedClock === '17:35' && arrival?.speedKmh === 24,
+      JSON.stringify(arrival))
+    check('llegada: trae vehículo, rumbo y posición',
+      arrival?.vehicleId === '151' && arrival?.bearing === 229
+        && Math.abs(arrival?.lat - 40.955185) < 1e-9 && Math.abs(arrival?.lon + 5.6763767) < 1e-9)
+
+    const bare = parseStopFeed('16', JSON.stringify({ data: [{ lineCode: '4', expectedArrival: '2026-12-05T17:05:00Z' }] }), observedAt)
+    const bareArrival = bare.arrivals[0]
+    check('llegada sin extras: ningún campo opcional inventado',
+      bareArrival && ['distanceMeters', 'delayMinutes', 'aimedClock', 'speedKmh', 'vehicleId', 'bearing', 'lat', 'lon']
+        .every((field) => !(field in bareArrival)))
+
+    // Texto de la línea secundaria.
+    const detail = parser.describeArrivalDetail({ delayMinutes: 34, aimedClock: '17:27', distanceMeters: 6341, speedKmh: 25 })
+    check('detalle: "+34 min de retraso · prog. 17:27 · a 6,3 km · 25 km/h"',
+      detail?.delay === '+34 min de retraso' && detail.late === true
+        && detail.rest.join(' · ') === 'prog. 17:27 · a 6,3 km · 25 km/h')
+    check('detalle: en hora, adelantado y parado',
+      parser.describeArrivalDetail({ delayMinutes: 0 })?.delay === 'en hora'
+        && parser.describeArrivalDetail({ delayMinutes: -3 })?.delay === 'adelantado 3 min'
+        && parser.describeArrivalDetail({ delayMinutes: -3 })?.late === false
+        && parser.describeArrivalDetail({ speedKmh: 0 })?.rest[0] === 'parado'
+        && parser.describeArrivalDetail({ delayMinutes: 2 })?.late === false)
+    check('detalle: sin datos no pinta nada', parser.describeArrivalDetail({}) === null)
+
+    // Posiciones, catálogo de líneas y recorrido oficial.
+    const vehicles = live.parseVehiclePositions(JSON.stringify({ data: [
+      { vehicleId: '149', lineCode: '4', lineName: 'Cementerio - Puente Ladrillo', longitude: '-5.6627483', latitude: '40.96119', bearing: '14', speed: '8.33' },
+      { vehicleId: '149', lineCode: '4', lineName: 'Cementerio - Puente Ladrillo', longitude: '-5.6627483', latitude: '40.96119', bearing: '14', speed: '8.33' },
+      { vehicleId: '0', lineCode: '4', longitude: '0', latitude: '0' },
+      { vehicleId: '7', lineCode: '', longitude: '-5.6', latitude: '40.9' },
+    ] }))
+    check('posiciones: se leen, sin duplicados ni (0,0) ni filas sin línea',
+      vehicles.length === 1 && vehicles[0].speedKmh === 30 && vehicles[0].bearing === 14
+        && vehicles[0].lat === 40.96119, JSON.stringify(vehicles))
+    check('posiciones: acepta el cuerpo ya deserializado (CapacitorHttp)',
+      live.parseVehiclePositions({ data: [{ vehicleId: '1', lineCode: '2', longitude: '-5.6', latitude: '40.9', bearing: '', speed: '' }] })[0]?.bearing === null)
+    check('posiciones: basura -> []', live.parseVehiclePositions('<html>').length === 0 && live.parseVehiclePositions(null).length === 0)
+
+    const lines = live.parseOperatorLines(JSON.stringify({ data: [
+      { lineRef: '4', lineName: 'Cementerio - Puente Ladrillo', directions: ['411'] },
+      { lineRef: '', lineName: 'x' },
+    ] }))
+    check('catálogo: nombre oficial por línea', lines.length === 1 && lines[0].lineId === '4')
+
+    const route = live.parseOfficialRoute(JSON.stringify({
+      lineNumber: '4', lineName: 'CEMENTERIO - PUENTE LADRLLO', generatedAt: '2026-06-04T07:13:29.484Z', stopsCount: 1,
+      geometry: { type: 'LineString', coordinates: [[-5.632064, 40.973436], [-5.632083, 40.973431], ['x', 1]] },
+      stops: [{ stopRef: '295', stopName: 'Cementerio', latitude: 40.97, longitude: -5.63 }],
+    }))
+    check('recorrido: GeoJSON [lon,lat] pasa a [lat,lon] y descarta puntos rotos',
+      route?.path.length === 2 && route.path[0][0] === 40.973436 && route.path[0][1] === -5.632064
+        && route.stops[0]?.stopId === '295')
+    check('recorrido: sin LineString usable -> null',
+      live.parseOfficialRoute('{}') === null
+        && live.parseOfficialRoute(JSON.stringify({ geometry: { type: 'Point', coordinates: [0, 0] } })) === null)
+
+    // Cableado: apagado por defecto, sin cola de llegadas, proxies de desarrollo.
+    const stateSource = await readSource(path.join(projectRoot, 'src', 'state.ts'))
+    const liveSource = await readSource(path.join(projectRoot, 'src', 'services', 'operator-live.ts'))
+    const viteSource = await readSource(path.join(projectRoot, 'vite.config.ts'))
+    const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    check('ajuste: advancedFeatures apagado por defecto y normalizado',
+      /advancedFeatures: false,/.test(stateSource) && /settings\.advancedFeatures = settings\.advancedFeatures === true/.test(stateSource))
+    check('operator-live no usa la cola de llegadas',
+      !/from '\.\/arrivals'/.test(liveSource) && /POSITIONS_MIN_INTERVAL_MS = 15_000/.test(liveSource))
+    check('vite: proxies /api/positions, /api/lines y /api/routes',
+      ["'/api/positions'", "'/api/lines'", "'/api/routes'"].every((key) => viteSource.includes(key)))
+    check('vista: la línea extra solo se pinta con el ajuste encendido',
+      /if \(!state\.settings\.advancedFeatures\) \{\n    return ''/.test(viewsSource))
   }
 
 

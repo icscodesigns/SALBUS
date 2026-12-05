@@ -6,9 +6,10 @@ import {
   BUNDLED_GTFS_URL,
   gtfsDate,
   loadSchedule,
+  loadScheduleRange,
   openGtfsZip,
   readGtfsCsv,
-  scheduleFromZip,
+  scheduleSourceBytes,
   serviceDateRange,
 } from './schedule'
 import { headerValue, parseHttpDate } from './traffic-cuts'
@@ -29,7 +30,9 @@ import type { ScheduleDataset } from '../types'
  *   - Despues, y cada vez que la app vuelve a primer plano, se mira si toca
  *     descargar (`downloadDue`): sin feed guardado, si no cubre hoy, si le
  *     quedan menos de `MIN_DAYS_LEFT` dias o si la ultima descarga tiene mas de
- *     `REFRESH_EVERY_MS`. Tras un fallo se espera `RETRY_AFTER_FAILURE_MS`.
+ *     `REFRESH_EVERY_MS`. Tras un fallo de descarga (red, tiempo agotado, 5xx)
+ *     se espera `RETRY_AFTER_TRANSIENT_MS`; tras un feed rechazado (zip
+ *     invalido, no encaja con la red, no mejora), `RETRY_AFTER_FAILURE_MS`.
  *   - Lo descargado se valida (`validateFeed` + que el horario se pueda
  *     construir) y solo se adopta si es mas util que el que se esta usando
  *     (`isMoreUseful`). Si no, se descarta y se sigue con el anterior.
@@ -52,11 +55,25 @@ export const REFRESH_EVERY_MS = 3 * 24 * 60 * 60 * 1000
 export const MIN_DAYS_LEFT = 5
 
 /**
- * Tras un intento fallido (sin red, error, feed rechazado), cuanto se espera
- * antes del siguiente automatico. Evita descargar varios MB cada vez que se
- * vuelve a la app mientras la fuente no publica nada mejor.
+ * Tras un feed rechazado (zip invalido, no encaja con la red, no mejora al que
+ * se tiene), cuanto se espera antes del siguiente intento automatico. Evita
+ * descargar varios MB cada vez que se vuelve a la app mientras la fuente no
+ * publica nada mejor.
  */
 export const RETRY_AFTER_FAILURE_MS = 6 * 60 * 60 * 1000
+
+/**
+ * Tras un fallo transitorio de descarga (sin red un momento, tiempo agotado,
+ * 5xx): no se ha bajado nada, asi que reintentar pronto sale barato y evita
+ * quedarse seis horas sin horario nuevo por un tunel o un corte de cobertura.
+ */
+export const RETRY_AFTER_TRANSIENT_MS = 30 * 60 * 1000
+
+/** Dentro de la misma comprobacion, espera antes del unico reintento inmediato. */
+export const IMMEDIATE_RETRY_DELAY_MS = 3_000
+
+/** Tiempo maximo de la descarga en el navegador (en Android lo limita CapacitorHttp). */
+export const FETCH_TIMEOUT_MS = 60_000
 
 /** Proporcion minima de paradas y lineas de la red que el feed debe conocer. */
 export const MIN_NETWORK_MATCH = 0.6
@@ -93,6 +110,17 @@ export interface ScheduleOrigin extends FeedRange {
 }
 
 export type DownloadReason = 'no-feed' | 'not-today' | 'few-days-left' | 'old' | 'forced'
+
+/**
+ * Tipo de fallo de la ultima comprobacion: `transient` es de descarga (red,
+ * tiempo agotado, 5xx) y `rejected` es que el feed llego pero no sirve.
+ */
+export type FeedFailureKind = 'transient' | 'rejected'
+
+export interface FeedFailure {
+  at: number
+  kind: FeedFailureKind
+}
 
 export interface DownloadDecision {
   due: boolean
@@ -143,21 +171,64 @@ export function coversDay(range: FeedRange | null, today: string): boolean {
   return range !== null && range.validFrom <= today && today <= range.validTo
 }
 
+/** Cuanto se espera tras un fallo de este tipo. */
+export function retryWaitMs(kind: FeedFailureKind): number {
+  return kind === 'transient' ? RETRY_AFTER_TRANSIENT_MS : RETRY_AFTER_FAILURE_MS
+}
+
+/**
+ * Lee el fallo guardado. Las versiones anteriores guardaban solo la hora, como
+ * numero en texto ("1731837600000"): eso se lee como `rejected`, la espera
+ * larga de siempre. Lo nuevo es JSON `{"at":..., "kind":"transient"|"rejected"}`.
+ * Cualquier otra cosa es null.
+ */
+export function parseStoredFailure(raw: string | null): FeedFailure | null {
+  if (raw === null || raw.trim() === '') {
+    return null
+  }
+
+  const legacy = Number(raw)
+  if (Number.isFinite(legacy)) {
+    return legacy > 0 ? { at: legacy, kind: 'rejected' } : null
+  }
+
+  try {
+    const value = JSON.parse(raw) as Partial<FeedFailure> | null
+    if (
+      value
+      && typeof value.at === 'number'
+      && Number.isFinite(value.at)
+      && value.at > 0
+      && (value.kind === 'transient' || value.kind === 'rejected')
+    ) {
+      return { at: value.at, kind: value.kind }
+    }
+  } catch {
+    // No es JSON: se ignora.
+  }
+  return null
+}
+
 /**
  * Si toca descargar.
  *
- * `lastFailureAt` manda primero: tras un fallo o un feed rechazado se espera
- * `RETRY_AFTER_FAILURE_MS` aunque el guardado no cubra hoy, o cada vuelta a la
- * app descargaria otra vez varios MB para nada. Un reloj descuadrado (descarga
+ * `lastFailure` manda primero: tras un fallo se espera aunque el guardado no
+ * cubra hoy, o cada vuelta a la app descargaria otra vez varios MB para nada.
+ * La espera depende del tipo (`retryWaitMs`): 30 min si fue la descarga
+ * (transitorio), 6 h si el feed llego y se rechazo. Un numero suelto (valor de
+ * versiones anteriores) cuenta como `rejected`. Un reloj descuadrado (descarga
  * "en el futuro") cuenta como descarga antigua.
  */
 export function downloadDue(
   meta: Pick<StoredFeedMeta, 'validFrom' | 'validTo' | 'downloadedAt'> | null,
-  lastFailureAt: number | null,
+  lastFailure: FeedFailure | number | null,
   now: Date,
 ): DownloadDecision {
   const time = now.getTime()
-  if (lastFailureAt !== null && lastFailureAt <= time && time - lastFailureAt < RETRY_AFTER_FAILURE_MS) {
+  const failure: FeedFailure | null = typeof lastFailure === 'number'
+    ? { at: lastFailure, kind: 'rejected' }
+    : lastFailure
+  if (failure !== null && failure.at <= time && time - failure.at < retryWaitMs(failure.kind)) {
     return { due: false, reason: 'waiting-retry' }
   }
 
@@ -203,6 +274,11 @@ export function pickFeed(
     return { use: 'bundled', stale: bundled.validTo < today }
   }
   return { use: null, stale: true }
+}
+
+/** Un zip empieza por "PK\x03\x04"; si no, lo recibido no es un zip (p. ej. HTML con un 200). */
+export function hasZipSignature(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04
 }
 
 /** Un feed recien descargado mejora al actual: cubre hoy, o termina mas tarde. */
@@ -379,8 +455,23 @@ const DB_NAME = 'salbus-gtfs'
 const STORE = 'feed'
 const META_KEY = 'meta'
 const DATA_KEY = 'zip'
-/** Ultimo intento fallido o rechazado (ms): dato pequeño, va en localStorage. */
+/**
+ * Ultimo intento fallido o rechazado: dato pequeño, va en localStorage. JSON
+ * `{at, kind}`; las versiones anteriores guardaban solo la hora (`parseStoredFailure`).
+ */
 const FAILURE_KEY = 'salbus.gtfsFeed.lastFailureAt'
+
+/**
+ * Tiempo maximo para abrir la base y para una operacion pequeña (la lectura de
+ * los metadatos). IndexedDB puede quedarse sin contestar (otra conexion con una
+ * version antigua que no se cierra, almacenamiento bloqueado por el sistema...)
+ * y sin limite el arranque esperaba para siempre: ahora se rinde y lo que se
+ * lee es null, como si no hubiera feed guardado.
+ */
+export const IDB_TIMEOUT_MS = 4_000
+
+/** Lo mismo para mover el zip entero (varios MB), que en un movil lento tarda mas. */
+export const IDB_DATA_TIMEOUT_MS = 15_000
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -388,19 +479,52 @@ function openDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB no disponible.'))
       return
     }
+
+    // Se contesta una sola vez. Si la apertura se da por perdida y despues
+    // llega, la conexion se cierra para no dejarla abierta sin dueño.
+    let settled = false
+    const settle = (action: () => void) => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        action()
+      }
+    }
+    const timer = setTimeout(
+      () => settle(() => reject(new Error('IndexedDB tarda demasiado en abrir.'))),
+      IDB_TIMEOUT_MS,
+    )
+
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => {
       request.result.createObjectStore(STORE)
     }
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error ?? new Error('No se pudo abrir IndexedDB.'))
+    request.onsuccess = () => {
+      const db = request.result
+      // Si otra pestaña o version pide actualizar la base, se cede el paso.
+      db.onversionchange = () => db.close()
+      if (settled) {
+        db.close()
+      } else {
+        settle(() => resolve(db))
+      }
+    }
+    request.onerror = () => settle(() => reject(request.error ?? new Error('No se pudo abrir IndexedDB.')))
+    // Otra conexion impide abrir/actualizar: no se espera a que la suelte.
+    request.onblocked = () => settle(() => reject(new Error('IndexedDB bloqueado por otra conexion.')))
   })
 }
 
-async function withStore<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest | null): Promise<T> {
+async function withStore<T>(
+  mode: IDBTransactionMode,
+  work: (store: IDBObjectStore) => IDBRequest | null,
+  timeoutMs = IDB_TIMEOUT_MS,
+): Promise<T> {
   const db = await openDb()
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('IndexedDB tarda demasiado en contestar.')), timeoutMs)
       const tx = db.transaction(STORE, mode)
       const request = work(tx.objectStore(STORE))
       tx.oncomplete = () => resolve((request?.result ?? undefined) as T)
@@ -408,6 +532,7 @@ async function withStore<T>(mode: IDBTransactionMode, work: (store: IDBObjectSto
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB abortado.'))
     })
   } finally {
+    clearTimeout(timer)
     db.close()
   }
 }
@@ -432,7 +557,7 @@ export async function readStoredMeta(): Promise<StoredFeedMeta | null> {
 
 async function readStoredData(): Promise<ArrayBuffer | null> {
   try {
-    const value = await withStore<unknown>('readonly', (store) => store.get(DATA_KEY))
+    const value = await withStore<unknown>('readonly', (store) => store.get(DATA_KEY), IDB_DATA_TIMEOUT_MS)
     return value instanceof ArrayBuffer ? value : null
   } catch {
     return null
@@ -445,7 +570,7 @@ async function writeStored(meta: StoredFeedMeta, data: ArrayBuffer | null): Prom
       store.put(data, DATA_KEY)
     }
     return store.put(meta, META_KEY)
-  })
+  }, data ? IDB_DATA_TIMEOUT_MS : IDB_TIMEOUT_MS)
 }
 
 async function clearStored(): Promise<void> {
@@ -456,21 +581,20 @@ async function clearStored(): Promise<void> {
   }
 }
 
-function readFailureAt(): number | null {
+function readFailure(): FeedFailure | null {
   try {
-    const value = Number(window.localStorage.getItem(FAILURE_KEY))
-    return Number.isFinite(value) && value > 0 ? value : null
+    return parseStoredFailure(window.localStorage.getItem(FAILURE_KEY))
   } catch {
     return null
   }
 }
 
-function writeFailureAt(at: number | null): void {
+function writeFailure(failure: FeedFailure | null): void {
   try {
-    if (at === null) {
+    if (failure === null) {
       window.localStorage.removeItem(FAILURE_KEY)
     } else {
-      window.localStorage.setItem(FAILURE_KEY, String(at))
+      window.localStorage.setItem(FAILURE_KEY, JSON.stringify(failure))
     }
   } catch {
     // Sin almacenamiento: se reintentara en la siguiente vuelta, sin mas.
@@ -490,15 +614,33 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes
 }
 
+/** Fallo de la descarga; `transient` si merece reintentarse pronto (red, tiempo agotado, 5xx). */
+class FeedDownloadError extends Error {
+  readonly transient: boolean
+
+  constructor(message: string, transient: boolean) {
+    super(message)
+    this.transient = transient
+  }
+}
+
+function statusError(status: number): FeedDownloadError {
+  return new FeedDownloadError(`la fuente respondió ${status}`, status >= 500 || status === 408 || status === 429)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 /**
  * Descarga el zip.
  *
  * En Android, con CapacitorHttp: no esta sujeto a CORS y con `responseType`
  * `arraybuffer` el plugin nativo devuelve el cuerpo en base64. En el navegador
- * se intenta un fetch normal; sin CORS en la fuente fallara y se seguira con lo
- * que haya.
+ * se intenta un fetch normal, con tiempo maximo; sin CORS en la fuente fallara
+ * y se seguira con lo que haya.
  */
-async function downloadFeed(url: string): Promise<{ data: ArrayBuffer, lastModified: number | null }> {
+async function downloadFeedOnce(url: string): Promise<{ data: ArrayBuffer, lastModified: number | null }> {
   let bytes: Uint8Array
   let headers: unknown
 
@@ -511,29 +653,59 @@ async function downloadFeed(url: string): Promise<{ data: ArrayBuffer, lastModif
       readTimeout: 60_000,
     })
     if (response.status !== 200) {
-      throw new Error(`la fuente respondió ${response.status}`)
+      throw statusError(response.status)
     }
     if (typeof response.data !== 'string') {
-      throw new Error('la fuente no devolvió un fichero')
+      throw new FeedDownloadError('la fuente no devolvió un fichero', false)
     }
     bytes = base64ToBytes(response.data)
     headers = response.headers
   } else {
-    const response = await fetch(url, { cache: 'no-store' })
-    if (!response.ok) {
-      throw new Error(`la fuente respondió ${response.status}`)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+    try {
+      const response = await fetch(url, { cache: 'no-store', signal: controller.signal })
+      if (!response.ok) {
+        throw statusError(response.status)
+      }
+      bytes = new Uint8Array(await response.arrayBuffer())
+      headers = response.headers
+    } finally {
+      clearTimeout(timer)
     }
-    bytes = new Uint8Array(await response.arrayBuffer())
-    headers = response.headers
   }
 
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_FEED_BYTES) {
-    throw new Error(`el fichero tiene un tamaño imposible (${bytes.byteLength} bytes)`)
+    throw new FeedDownloadError(`el fichero tiene un tamaño imposible (${bytes.byteLength} bytes)`, false)
+  }
+  if (!hasZipSignature(bytes)) {
+    throw new FeedDownloadError('la fuente no devolvió un zip (¿una página web en su lugar?)', false)
   }
 
   // Copia a un ArrayBuffer propio: es lo que se guarda en IndexedDB.
   const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
   return { data, lastModified: parseHttpDate(headerValue(headers, 'last-modified')) }
+}
+
+/** Un fallo transitorio se reintenta una vez, a los pocos segundos, dentro de la misma comprobacion. */
+async function downloadFeed(url: string): Promise<{ data: ArrayBuffer, lastModified: number | null }> {
+  try {
+    return await downloadFeedOnce(url)
+  } catch (error) {
+    if (!isTransientDownloadError(error)) {
+      throw error
+    }
+    await sleep(IMMEDIATE_RETRY_DELAY_MS)
+    return downloadFeedOnce(url)
+  }
+}
+
+/**
+ * Red caida, tiempo agotado (AbortError) o 5xx: transitorio. Un error con
+ * `transient: false` (4xx, tamaño imposible, no es un zip) no lo es.
+ */
+function isTransientDownloadError(error: unknown): boolean {
+  return error instanceof FeedDownloadError ? error.transient : true
 }
 
 /* ------------------------------------------------------------------ *
@@ -562,6 +734,11 @@ function originFromSchedule(
  *
  * Si el descargado cubre hoy ni se abre el incluido. Si el guardado esta roto
  * se borra y se usa el incluido. Lanza solo si no hay ninguno utilizable.
+ *
+ * Leer un feed completo es lo caro (`loadSchedule`, en un worker). Elegir entre
+ * el guardado y el incluido, no: basta con el rango de fechas de cada uno, y el
+ * del incluido se saca de su calendario sin leer los pasos por parada. Asi solo
+ * se lee el feed que se va a usar, y no los dos como antes.
  */
 export async function loadBestSchedule(
   network: Network,
@@ -591,27 +768,37 @@ export async function loadBestSchedule(
     await clearStored()
   }
 
-  let bundled: { schedule: ScheduleDataset, origin: ScheduleOrigin | null } | null = null
-  try {
-    const schedule = await loadSchedule(network, BUNDLED_GTFS_URL)
-    bundled = { schedule, origin: originFromSchedule(schedule, 'bundled', null) }
-  } catch {
-    bundled = null
-  }
+  // Los bytes del incluido se piden una vez, solo si hacen falta, y valen para
+  // mirar su rango y para leerlo despues.
+  let bundledBytes: Promise<ArrayBuffer> | null = null
+  const getBundledBytes = () => (bundledBytes ??= scheduleSourceBytes(BUNDLED_GTFS_URL))
 
-  const choice = pickFeed(meta && !coversDay(meta, today) ? meta : null, bundled?.origin ?? null, today)
-  if (choice.use === 'downloaded') {
-    const stored = await loadStored()
-    if (stored) {
-      return stored
+  // Un guardado que no cubre hoy compite con el incluido: se decide con los
+  // rangos, sin leer ninguno de los dos feeds enteros.
+  if (meta && !coversDay(meta, today)) {
+    let bundledRange: FeedRange | null = null
+    try {
+      const range = await loadScheduleRange(await getBundledBytes())
+      bundledRange = range ? { validFrom: isoFromGtfs(range.from), validTo: isoFromGtfs(range.to) } : null
+    } catch {
+      bundledRange = null
     }
-    await clearStored()
+
+    if (pickFeed(meta, bundledRange, today).use === 'downloaded') {
+      const stored = await loadStored()
+      if (stored) {
+        return stored
+      }
+      await clearStored()
+    }
   }
 
-  if (!bundled) {
+  try {
+    const schedule = await loadSchedule(network, await getBundledBytes())
+    return { schedule, origin: originFromSchedule(schedule, 'bundled', null) }
+  } catch {
     throw new Error('No se pudo cargar ningún horario programado.')
   }
-  return bundled
 }
 
 let inFlight: Promise<FeedCheckResult> | null = null
@@ -623,7 +810,7 @@ let inFlight: Promise<FeedCheckResult> | null = null
  * bajar el mismo fichero.
  */
 function settleBackoff(meta: StoredFeedMeta, now: Date): void {
-  writeFailureAt(downloadDue(meta, null, now).due ? Date.now() : null)
+  writeFailure(downloadDue(meta, null, now).due ? { at: Date.now(), kind: 'rejected' } : null)
 }
 
 /**
@@ -658,15 +845,17 @@ async function runCheck(
   const meta = await readStoredMeta()
 
   if (!options.force) {
-    const decision = downloadDue(meta, readFailureAt(), clock())
+    const decision = downloadDue(meta, readFailure(), clock())
     if (!decision.due) {
       return { status: 'not-due', message: 'Todavía no toca buscar horario nuevo.' }
     }
   }
 
   const url = options.url ?? GTFS_FEED_URL
+  // `failed` es un fallo de descarga (se reintenta a los 30 min); `rejected`,
+  // un feed que llego y no sirve (seis horas).
   const fail = (status: 'failed' | 'rejected', message: string): FeedCheckResult => {
-    writeFailureAt(Date.now())
+    writeFailure({ at: Date.now(), kind: status === 'failed' ? 'transient' : 'rejected' })
     return { status, message }
   }
 
@@ -678,10 +867,15 @@ async function runCheck(
     // texto en ingles que no dice nada a quien lo lee.
     const detail = error instanceof TypeError
       ? 'sin conexión o la fuente no responde'
-      : error instanceof Error ? error.message : String(error)
-    return fail('failed', `No se pudo descargar el horario: ${detail}.`)
+      : error instanceof DOMException && error.name === 'AbortError'
+        ? 'la fuente tarda demasiado en responder'
+        : error instanceof Error ? error.message : String(error)
+    // Un fallo no transitorio (404, no es un zip...) es un rechazo: 6 h.
+    return fail(isTransientDownloadError(error) ? 'failed' : 'rejected', `No se pudo descargar el horario: ${detail}.`)
   }
 
+  // La validacion solo abre el zip y lee sus ficheros pequeños; la lectura de
+  // los pasos por parada (la cara) se hace despues, en un worker.
   let zip: JSZip
   try {
     zip = await openGtfsZip(download.data)
@@ -723,7 +917,7 @@ async function runCheck(
 
   let schedule: ScheduleDataset
   try {
-    schedule = await scheduleFromZip(zip, network)
+    schedule = await loadSchedule(network, download.data)
   } catch {
     return fail('rejected', 'El horario descargado no se ha podido leer.')
   }
