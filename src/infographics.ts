@@ -51,7 +51,7 @@ export const IG_GUIDES: IgGuide[] = [
     label: 'Buscar',
     iconName: 'search',
     summary:
-      'Encuentra una parada por su nombre o eligiendo una línea, en el mapa (con su recorrido y los autobuses) o entre las que tienes cerca. Desde su ficha la guardas en Inicio.',
+      'Encuentra una parada por su nombre o eligiendo una línea, en el mapa, donde ves su recorrido y dónde está ahora cada autobús de la línea, o entre las que tienes cerca. Desde su ficha la guardas en Inicio.',
     steps: ['Escribe una calle, o busca por línea', 'Toca la parada: salen sus tiempos', 'Guárdala y la tendrás en Inicio'],
   },
   {

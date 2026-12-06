@@ -1410,7 +1410,7 @@ function renderBuscar(): string {
     ${renderTabHeader(
       'search',
       'Buscar parada',
-      'Por su nombre o su línea, por cercanía a donde estás, o señalándola en el mapa.',
+      'Por su nombre o su línea, por cercanía a donde estás, o señalándola en el mapa. En los mapas verás también dónde están los autobuses de cada línea.',
     )}
 
     <div class="segmented is-tall" role="tablist">
@@ -2792,7 +2792,7 @@ const TOUR: TourStep[] = [
   {
     iconName: 'search',
     title: 'Buscar',
-    body: 'Encuentra una parada por su nombre o eligiendo una línea, entre las que tienes cerca (con la ubicación activada) o en el mapa, con el recorrido de cada línea y un botón para centrarlo.',
+    body: 'Encuentra una parada por su nombre o eligiendo una línea, entre las que tienes cerca (con la ubicación activada) o en el mapa, con el recorrido de cada línea, sus autobuses ubicados en el mapa y un botón para centrarlo.',
   },
   {
     iconName: 'route',
