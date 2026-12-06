@@ -4080,42 +4080,32 @@ button.tour-backdrop {
   box-shadow: var(--shadow-2);
 }
 
-/* Parada guardada con alguna línea afectada por un corte de tráfico: fondo
-   amarillento y borde ámbar. */
-.stop-card.is-cut {
-  background: var(--warn-soft);
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+/* Corte de tráfico en una parada guardada: una exclamación ámbar en la
+   esquina del número de parada y de cada línea afectada. Nada más. */
+.stop-code.has-cut,
+.line-chip.has-cut {
+  position: relative;
+  overflow: visible;
 }
 
-.stop-card.is-cut .stop-col-num,
-.stop-card.is-cut .stop-lines {
-  background: color-mix(in srgb, var(--warn) 10%, var(--warn-soft));
-}
-
-.stop-card.is-cut.is-expanded {
-  border-color: color-mix(in srgb, var(--warn) 60%, var(--border));
-}
-
-.stop-card.is-cut .stop-col-name:active {
-  background: color-mix(in srgb, var(--warn) 14%, var(--warn-soft));
-}
-
-.stop-cut-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  margin-top: 1px;
-  font-size: 11.5px;
-  font-weight: 700;
-  line-height: 1.25;
-  color: color-mix(in srgb, var(--warn) 85%, var(--text));
-}
-
-.stop-cut-note svg {
-  flex: none;
-  width: 13px;
-  height: 13px;
+.stop-code.has-cut::after,
+.line-chip.has-cut::after {
+  content: '!';
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 15px;
+  height: 15px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #ffb020;
+  color: #2e2100;
+  font-family: var(--font, inherit);
+  font-size: 11px;
+  font-weight: 900;
+  line-height: 1;
+  box-shadow: 0 0 0 2px var(--surface);
 }
 
 .stop-cols {

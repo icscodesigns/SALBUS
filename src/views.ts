@@ -2006,17 +2006,18 @@ function renderStopCard(stopId: string, nearest?: NearbyStop, reorderable = fals
   const label = favouriteLabel(stopId, stopName(stopId))
   const lines = state.network?.getLinesForStop(stopId) ?? []
   const syncing = state.stopSync[stopId] !== undefined
-  // Las paradas guardadas con alguna línea afectada por un corte de tráfico
-  // se resaltan en amarillo para verlo de un vistazo.
+  // Parada guardada con alguna línea afectada por un corte de tráfico: solo una
+  // exclamación sobre el número de parada y sobre el distintivo de cada línea
+  // afectada (en la columna de líneas y en sus llegadas). Sin texto ni fondo.
   const cut = saved ? cutLinesAt(lines) : new Set<string>()
   // El nombre oficial solo aporta algo si la parada se ha renombrado.
   const official = label === stopName(stopId) ? '' : stopName(stopId)
   const stop = esc(stopId)
 
   return `
-    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}${cut.size > 0 ? ' is-cut' : ''}" data-key="stop-${stop}"${reorderable ? ` data-reorder="${stop}"` : ''}>
+    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}" data-key="stop-${stop}"${reorderable ? ` data-reorder="${stop}"` : ''}>
       <div class="stop-cols">
-        <button class="stop-col stop-col-num${reorderable ? ' is-grip' : ''}" type="button" data-action="expand-stop" data-stop="${stop}" tabindex="-1" aria-hidden="true"${reorderable ? ' title="Arrastra para reordenar"' : ''}><span class="stop-code">${stop}</span></button>
+        <button class="stop-col stop-col-num${reorderable ? ' is-grip' : ''}" type="button" data-action="expand-stop" data-stop="${stop}" tabindex="-1" aria-hidden="true"${reorderable ? ' title="Arrastra para reordenar"' : ''}><span class="stop-code${cut.size > 0 ? ' has-cut' : ''}"${cut.size > 0 ? ` title="${esc(cutNote(cut))}"` : ''}>${stop}</span></button>
         <button
           class="stop-open stop-col stop-col-name"
           type="button"
@@ -2027,9 +2028,9 @@ function renderStopCard(stopId: string, nearest?: NearbyStop, reorderable = fals
           <span class="stop-name">${esc(label)}</span>
           ${official ? `<span class="stop-name-official">${esc(official)}</span>` : ''}
           <span class="sr-only">, parada ${stop}</span>
-          ${cut.size > 0 ? `<span class="stop-cut-note" title="${esc(cutNote(cut))}">${icon('warn')}<span>Corte en ${cut.size === 1 ? 'la línea' : 'las líneas'} ${esc(Array.from(cut).join(', '))}</span></span>` : ''}
+          ${cut.size > 0 ? `<span class="sr-only">. ${esc(cutNote(cut))}</span>` : ''}
         </button>
-        ${renderStopLines(stopId, lines)}
+        ${renderStopLines(stopId, lines, cut)}
         <div class="stop-col stop-col-opts${saved ? '' : ' is-three'}">
           <button class="mini-btn" type="button" data-action="stop-actions" data-stop="${stop}" aria-label="Avisos y seguimiento">${icon('bell')}</button>
           <button class="mini-btn${syncing ? ' is-spinning' : ''}" type="button" data-action="refresh-stop" data-stop="${stop}" aria-label="Actualizar esta parada">${icon('refresh')}</button>
@@ -2108,12 +2109,27 @@ function cutLinesAt(lines: TransitLine[]): Set<string> {
   return new Set(lines.map((line) => line.lineId).filter((lineId) => affected.has(lineId)))
 }
 
+/** Marca un distintivo de línea con la exclamación de corte de tráfico. */
+function cutMark(chip: string, affected: boolean): string {
+  return affected
+    ? chip.replace('class="line-chip', 'title="Línea afectada por un corte de tráfico" class="line-chip has-cut')
+    : chip
+}
+
+/** ¿La línea pasa por un corte de tráfico y la parada está guardada? */
+function cutAtSavedStop(stopId: string, lineId: string): boolean {
+  if (!isFavourite(stopId)) {
+    return false
+  }
+  return homeTrafficSummary().lines.some((line) => line.lineId === lineId)
+}
+
 function cutNote(cut: Set<string>): string {
   const ids = Array.from(cut).join(', ')
   return cut.size === 1 ? `La línea ${ids} está afectada por un corte de tráfico` : `Las líneas ${ids} están afectadas por un corte de tráfico`
 }
 
-function renderStopLines(stopId: string, lines: TransitLine[]): string {
+function renderStopLines(stopId: string, lines: TransitLine[], cut: Set<string> = new Set()): string {
   const open = `<button class="stop-col stop-col-lines stop-lines" type="button" data-action="expand-stop" data-stop="${esc(
     stopId,
   )}" tabindex="-1" aria-hidden="true">`
@@ -2130,7 +2146,7 @@ function renderStopLines(stopId: string, lines: TransitLine[]): string {
   const hidden = fits ? [] : lines.slice(STOP_LINES_SLOTS - 1)
 
   return `${open}
-      ${visible.map((line) => lineChip(line.lineId, line.color, 'sm')).join('')}
+      ${visible.map((line) => cutMark(lineChip(line.lineId, line.color, 'sm'), cut.has(line.lineId))).join('')}
       ${
         hidden.length > 0
           ? `<span class="line-chip is-sm is-more" title="${esc(
@@ -2336,7 +2352,7 @@ function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): 
   // columna del texto solo cabia uno por renglon en un movil estrecho.
   return `
     <article class="arrival${arrivalTone(arrival)}${extra ? ' has-extra' : ''}">
-      ${lineChip(arrival.lineId, lineColor(arrival.lineId))}
+      ${cutMark(lineChip(arrival.lineId, lineColor(arrival.lineId)), !showStop && cutAtSavedStop(stopId, arrival.lineId))}
       <div class="arrival-copy">
         <p class="arrival-dest">${esc(
           showStop ? describeArrival(stopId, arrival.lineId) : arrivalDirection(stopId, arrival.lineId),
