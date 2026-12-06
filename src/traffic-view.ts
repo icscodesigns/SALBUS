@@ -1,6 +1,5 @@
 import { state } from './state'
 import {
-  ALERT_SOON_DAYS,
   NEAR_METERS,
   STALE_SOURCE_DAYS,
   UPCOMING_DAYS,
@@ -22,7 +21,9 @@ import {
   type LineShape,
   type TrafficCut,
 } from './services/traffic-cuts'
-import { emptyState, esc, icon, lineChip } from './ui'
+import { emptyState, esc, icon, lineChip, skeletonRow } from './ui'
+import { refreshIntervalMs } from './services/refresh-config'
+import type { LineDirection } from './types'
 
 /**
  * Cortes de tráfico del Ayuntamiento: carga, refresco y pintado.
@@ -37,13 +38,12 @@ import { emptyState, esc, icon, lineChip } from './ui'
  * estado vacío. Nada se registra como error ni se avisa con un aviso emergente.
  */
 
-/**
- * Cada cuánto se vuelve a descargar el fichero.
- *
- * El Ayuntamiento lo actualiza más o menos una vez al día: pedirlo cada vez que
- * se abre la app sería gastar datos y trabajar su servidor por nada.
+/*
+ * Cada cuánto se vuelve a descargar el fichero: `refreshIntervalMs('trafficCuts')`,
+ * 3 h recomendadas. El Ayuntamiento lo actualiza más o menos una vez al día:
+ * pedirlo cada vez que se abre la app sería gastar datos y trabajar su servidor
+ * por nada.
  */
-const MIN_REFRESH_MS = 3 * 60 * 60 * 1000
 
 /** Tras un fallo, cuánto se espera para intentarlo otra vez. */
 const RETRY_AFTER_FAILURE_MS = 15 * 60 * 1000
@@ -64,17 +64,9 @@ let shapes: LineShape[] | null = null
 let shapesPromise: Promise<LineShape[] | null> | null = null
 let impactsByCut = new Map<string, LineImpact[]>()
 
-/** Panel de cortes de Inicio desplegado. Solo en memoria: al reabrir la app vuelve plegado. */
-let panelOpen = false
-
 /* ------------------------------------------------------------------ *
  * Carga                                                                *
  * ------------------------------------------------------------------ */
-
-/** Pliega o despliega el panel de cortes de Inicio; quien lo llama repinta. */
-export function toggleTrafficCutsPanel(): void {
-  panelOpen = !panelOpen
-}
 
 /** Arranca la carga: primero la caché, luego la red. Se llama una vez al arrancar. */
 export function initTrafficCuts(onChange: () => void): void {
@@ -103,14 +95,24 @@ export function refreshTrafficCuts(): void {
   void refresh()
 }
 
-async function refresh(): Promise<void> {
+/** Ajustes › Datos: descarga ya, haya tocado o no. */
+export async function forceTrafficCuts(): Promise<void> {
+  await refresh(true)
+}
+
+/** Ajustes › Datos: cuándo se descargó y si está descargando. */
+export function trafficCutsInfo(): { fetchedAt: number | null, sourceModified: number | null, loading: boolean, failed: boolean } {
+  return { fetchedAt, sourceModified, loading: inFlight, failed: phase === 'error' }
+}
+
+async function refresh(force = false): Promise<void> {
   if (inFlight) {
     return
   }
 
   const now = Date.now()
-  const fresh = fetchedAt !== null && fetchedAt <= now && now - fetchedAt < MIN_REFRESH_MS
-  if (fresh || now - lastAttemptAt < RETRY_AFTER_FAILURE_MS) {
+  const fresh = fetchedAt !== null && fetchedAt <= now && now - fetchedAt < refreshIntervalMs('trafficCuts')
+  if (!force && (fresh || now - lastAttemptAt < RETRY_AFTER_FAILURE_MS)) {
     return
   }
 
@@ -176,110 +178,104 @@ async function recomputeImpacts(): Promise<void> {
  * Pintado                                                              *
  * ------------------------------------------------------------------ */
 
-/**
- * Icono de aviso de Inicio, con el panel de cortes que se despliega debajo.
- *
- * El icono está siempre. Apagado cuando no hay ningún corte en curso ni previsto
- * en los próximos `ALERT_SOON_DAYS` días; iluminado, con el número de cortes,
- * cuando los hay. Cuentan todos, afecten o no al trazado de alguna línea: lo que
- * se quiere saber es si la ciudad tiene calles cortadas. Plegado por defecto.
- */
-export function renderTrafficCutsNotice(): string {
-  const today = new Date()
-  const alerts = alertCuts(cuts, today)
-  const lit = alerts.length > 0
-  const count = alerts.length
-
-  // Sin datos todavía (cargando o sin red), apagado no puede decir «sin cortes».
-  const unknown = fetchedAt === null
-  const caption = lit
-    ? `${count} ${count === 1 ? 'corte' : 'cortes'} de tráfico`
-    : unknown
-      ? phase === 'idle' || phase === 'loading' ? 'Consultando cortes de tráfico' : 'Cortes de tráfico: sin datos'
-      : 'Sin cortes de tráfico'
-  const label = lit
-    ? `${caption}, en curso o ${count === 1 ? 'previsto' : 'previstos'} en los próximos ${ALERT_SOON_DAYS} días`
-    : unknown
-      ? caption
-      : `${caption} activos ni previstos en los próximos ${ALERT_SOON_DAYS} días`
-
-  return `
-    <div class="traffic-alert${lit ? ' is-lit' : ''}">
-      <button
-        class="traffic-alert-toggle"
-        type="button"
-        data-action="toggle-traffic-cuts"
-        aria-expanded="${panelOpen ? 'true' : 'false'}"
-        ${panelOpen ? 'aria-controls="traffic-cuts-panel"' : ''}
-        aria-label="${esc(`${label}. ${panelOpen ? 'Ocultar' : 'Ver'} información de cortes`)}"
-      >
-        <span class="traffic-alert-icon">
-          ${icon('warn')}
-          ${lit ? `<span class="traffic-alert-badge" aria-hidden="true">${count}</span>` : ''}
-        </span>
-        <span class="traffic-alert-caption">${esc(caption)}</span>
-        ${icon('chevronDown', 'traffic-alert-chevron')}
-      </button>
-      ${panelOpen ? renderAlertPanel(alerts, today) : ''}
-    </div>
-  `
+/** Una línea afectada por uno o varios cortes, con los destinos de los sentidos tocados. */
+export interface AffectedLine {
+  lineId: string
+  color: string
+  /** Destinos («Vistahermosa») de los sentidos que pasan por el corte; vacío si no se sabe. */
+  towards: string[]
 }
 
-/** Panel desplegado: los cortes que encienden el icono o, si no hay, por qué está apagado. */
-function renderAlertPanel(alerts: DatedCut[], today: Date): string {
-  let body: string
+/** Aviso del pie (las fechas son días completos, la estimación es por cercanía). */
+let disclaimerOpen = false
 
-  if (alerts.length > 0) {
-    body = alerts.map((item) => renderCut(item, today)).join('')
-  } else if (fetchedAt === null) {
-    // Sin datos nunca: un icono apagado no puede pasar por «no hay cortes».
-    body = `<p class="traffic-alert-empty">${
-      phase === 'idle' || phase === 'loading'
-        ? 'Consultando los cortes de tráfico del Ayuntamiento…'
-        : 'No se han podido consultar los cortes de tráfico del Ayuntamiento. Se volverá a intentar cuando haya conexión.'
-    }</p>`
-  } else {
-    body = `<p class="traffic-alert-empty">No hay cortes activos ni previstos en los próximos ${ALERT_SOON_DAYS} días.</p>`
+/** Abre o cierra la explicación del icono de información del pie de Tráfico. */
+export function toggleTrafficDisclaimer(): void {
+  disclaimerOpen = !disclaimerOpen
+}
+
+/** «Vistahermosa (232)» → «Vistahermosa». La red trae el número de la parada final. */
+export function cleanPlace(name: string): string {
+  return name.replace(/\s*\(\s*\d+\s*\)?\s*$/u, '').replace(/\s*\(\d+$/u, '').trim()
+}
+
+/** Líneas (y sentidos) a los que afecta un conjunto de cortes, por número de línea. */
+export function affectedLines(items: DatedCut[]): AffectedLine[] {
+  const byLine = new Map<string, Map<string, LineDirection>>()
+
+  for (const item of items) {
+    for (const impact of impactsByCut.get(item.cut.id) ?? []) {
+      const directions = byLine.get(impact.lineId) ?? new Map<string, LineDirection>()
+      for (const key of impact.directionKeys) {
+        const direction = state.network?.directionByKey.get(key)
+        if (direction && !direction.circular) {
+          directions.set(key, direction)
+        }
+      }
+      byLine.set(impact.lineId, directions)
+    }
   }
 
-  // El dato con el que se ha decidido: sin él, «apagado» no dice cuán fiable es.
-  let source = ''
+  return Array.from(byLine.entries())
+    .sort(([left], [right]) => left.localeCompare(right, 'es', { numeric: true }))
+    .map(([lineId, directions]) => {
+      // Los recorridos parciales (refuerzos hasta Gran Vía, Hospitales…) van
+      // por el mismo sitio que el completo: si el completo ya está, sobran.
+      const all = Array.from(directions.values())
+      const main = all.filter((direction) => !direction.partial)
+      const towards = new Set((main.length > 0 ? main : all).map((direction) => cleanPlace(direction.destination)))
+      return {
+        lineId,
+        color: state.network?.getLineColor(lineId) ?? '#173764',
+        towards: Array.from(towards).sort((left, right) => left.localeCompare(right, 'es')),
+      }
+    })
+}
+
+/** Solo cuentan los cortes que tocan el trazado de alguna línea. */
+function affecting(items: DatedCut[]): DatedCut[] {
+  return items.filter((item) => (impactsByCut.get(item.cut.id)?.length ?? 0) > 0)
+}
+
+/** Estado de los datos de cortes, para quien los resume fuera de esta pestaña. */
+export function trafficCutsPhase(): 'loading' | 'error' | 'ok' {
   if (fetchedAt !== null) {
-    const stale = isSourceStale(sourceModified, today)
-    source = `
-      <div class="traffic-alert-source${stale ? ' is-warn' : ''}">
-        ${icon(stale ? 'warn' : 'clock')}
-        <span>
-          ${esc(describeSourceUpdate(sourceModified, fetchedAt, today))}.
-          ${stale ? `Lleva más de ${STALE_SOURCE_DAYS} días sin cambios: puede haber cortes recientes que aún no aparecen aquí.` : ''}
-        </span>
-      </div>
-    `
+    return 'ok'
   }
-
-  return `
-    <section class="traffic-alert-panel" id="traffic-cuts-panel" aria-label="Cortes de tráfico">
-      ${body}
-      ${source}
-      <div class="traffic-alert-foot">
-        <button class="btn btn-secondary btn-sm" type="button" data-action="tab" data-tab="trafico">Ver detalle</button>
-      </div>
-    </section>
-  `
+  return phase === 'idle' || phase === 'loading' ? 'loading' : 'error'
 }
 
 /**
- * Contenido de la pestaña Tráfico: cortes en curso y de los próximos días.
- *
- * El título lo pone el encabezado de la pestaña (`renderTabHeader` en views),
- * así que aquí ya no se repite.
+ * Lo que enseña la etiqueta de cortes del panel de Inicio: las líneas
+ * afectadas por cortes en curso o que empiezan en los próximos
+ * `ALERT_SOON_DAYS` días, con su sentido. Un corte que no toca ninguna línea no
+ * le importa a quien usa el autobús, así que no cuenta.
  */
-export function renderTrafficCutsSection(): string {
+export function homeTrafficSummary(): { cuts: number, lines: AffectedLine[] } {
+  const items = affecting(alertCuts(cuts, new Date()))
+  return { cuts: items.length, lines: affectedLines(items) }
+}
 
-  // Nunca ha habido datos: navegador (la fuente no se puede leer) o sin conexión.
+/** «→ Vistahermosa, Aldehuela» o nada si no se sabe el sentido. */
+export function towardsLabel(line: AffectedLine): string {
+  return line.towards.length > 0 ? line.towards.join(', ') : 'ambos sentidos'
+}
+
+/**
+ * Contenido de la pestaña Tráfico: cortes en curso y de los próximos días que
+ * afectan a alguna línea. El título lo pone el encabezado de la pestaña
+ * (`renderTabHeader` en views); la fecha de los datos va en el pie.
+ */
+export function renderTrafficCutsSection(variant: 'a' | 'b'): string {
+
+  // Nunca ha habido datos: navegador sin proxy o sin conexión.
   if (fetchedAt === null) {
     if (phase === 'idle' || phase === 'loading') {
-      return `<p class="text-tiny">Consultando los cortes de tráfico del Ayuntamiento…</p>`
+      return `
+        ${skeletonRow()}
+        ${skeletonRow()}
+        <p class="text-tiny">Consultando los cortes de tráfico del Ayuntamiento…</p>
+      `
     }
 
     return `
@@ -294,104 +290,131 @@ export function renderTrafficCutsSection(): string {
   }
 
   const today = new Date()
-  const items = relevantCuts(cuts, today)
-  const later = laterCuts(cuts, today)
-  const hasActive = items.some((item) => item.status === 'active')
+  const items = affecting(relevantCuts(cuts, today))
+  const later = affecting(laterCuts(cuts, today))
 
-  // La fecha que cuenta es la de la fuente: la de descarga solo dice cuándo se
-  // consultó, y el portal lleva a veces semanas sin cambiar el fichero. El aviso
-  // de fuente antigua va dentro de este mismo bloque para no repetir la fecha.
-  const stale = isSourceStale(sourceModified, today)
-  const updated = `
-    <div class="traffic-updated${stale ? ' is-warn' : ''}" role="status">
-      ${icon(stale ? 'warn' : 'clock')}
-      <div class="traffic-updated-copy">
-        <strong>${esc(describeSourceUpdate(sourceModified, fetchedAt, today))}</strong>
-        ${
-          stale
-            ? `<span>Lleva más de ${STALE_SOURCE_DAYS} días sin cambios: puede haber cortes recientes que aún no aparecen aquí.</span>`
-            : ''
-        }
-      </div>
-    </div>
-  `
+  const list = (group: DatedCut[]) =>
+    `<div class="tcut-list">${group.map((item) => renderCut(item, today, variant)).join('')}</div>`
 
   const soon = items.length === 0
-    ? `<section class="card traffic-card"><div class="card-body">${emptyState(
+    ? `<section class="card"><div class="card-body">${emptyState(
         'check',
-        'Sin cortes en curso ni próximos',
-        'No hay ningún corte en curso ni previsto en los próximos días.',
+        'Ninguna línea afectada',
+        'No hay cortes de tráfico en curso ni previstos en los próximos días que afecten al recorrido de alguna línea.',
       )}</div></section>`
-    : `<section class="card traffic-card">${items.map((item) => renderCut(item, today)).join('')}</section>`
-
-  const soonGroup = later.length > 0 && items.length > 0
-    ? `<h3 class="traffic-group">En curso y próximos ${UPCOMING_DAYS} días</h3>${soon}`
-    : soon
-
-  const laterGroup = later.length > 0
-    ? `
-      <h3 class="traffic-group">Programados más adelante</h3>
-      <section class="card traffic-card">${later.map((item) => renderCut(item, today)).join('')}</section>
-    `
-    : ''
+    : list(items)
 
   return `
-    ${updated}
-    ${soonGroup}
-    ${
-      items.length > 0 && !hasActive
-        ? '<p class="text-tiny">Ahora mismo no hay ningún corte en curso; los de arriba empiezan en los próximos días.</p>'
-        : ''
-    }
-    ${laterGroup}
-    <p class="text-tiny">
-      Las fechas son días completos: la fuente no indica la hora de inicio ni de fin.
-      Las líneas se estiman por cercanía de su trazado al corte (a menos de ${NEAR_METERS} m de la calle): no es un
-      aviso de desvíos del Ayuntamiento y un corte puede dejar un carril libre.
-    </p>
+    <div class="traffic-body">
+      ${later.length > 0 && items.length > 0 ? `<h3 class="traffic-group">En curso y próximos ${UPCOMING_DAYS} días</h3>` : ''}
+      ${soon}
+      ${later.length > 0 ? `<h3 class="traffic-group">Programados más adelante</h3>${list(later)}` : ''}
+    </div>
+    ${renderTrafficFoot(today)}
   `
 }
 
-function renderCut(item: DatedCut, today: Date): string {
-  const { cut } = item
-  const impacts = impactsByCut.get(cut.id)
+/** Pie de la pestaña: fecha de los datos y, tras el icono, el aviso sobre cómo se estiman. */
+function renderTrafficFoot(today: Date): string {
+  if (fetchedAt === null) {
+    return ''
+  }
 
-  let lines: string
-  if (!impacts) {
-    lines = '<p class="text-tiny">No se ha podido estimar qué líneas pasan por aquí.</p>'
-  } else if (impacts.length === 0) {
-    lines = '<p class="text-tiny">No parece afectar al trazado de ninguna línea.</p>'
-  } else {
-    lines = `
-      <p class="text-tiny">Líneas posiblemente afectadas:</p>
-      <span class="chip-row">${sortedLineIds(impacts).map(chipFor).join('')}</span>
+  const stale = isSourceStale(sourceModified, today)
+
+  return `
+    <footer class="traffic-foot${stale ? ' is-warn' : ''}">
+      <div class="traffic-foot-row" role="status">
+        ${icon(stale ? 'warn' : 'clock')}
+        <span class="traffic-foot-text">${esc(describeSourceUpdate(sourceModified, fetchedAt, today))}</span>
+        <button
+          class="traffic-foot-info"
+          type="button"
+          data-action="toggle-traffic-disclaimer"
+          aria-expanded="${disclaimerOpen}"
+          aria-label="${disclaimerOpen ? 'Ocultar' : 'Ver'} cómo se calculan los cortes"
+        >${icon('info')}</button>
+      </div>
+      <div class="traffic-foot-more${disclaimerOpen ? ' is-open' : ''}"${disclaimerOpen ? '' : ' inert'}>
+        <div class="traffic-foot-more-inner">
+          ${stale ? `<p>La fuente lleva más de ${STALE_SOURCE_DAYS} días sin cambios: puede haber cortes recientes que aún no aparecen aquí.</p>` : ''}
+          <p>Las fechas son días completos: la fuente no indica la hora de inicio ni de fin.</p>
+          <p>Las líneas se estiman por cercanía de su trazado al corte (a menos de ${NEAR_METERS} m de la calle): no es un
+          aviso de desvíos del Ayuntamiento y un corte puede dejar un carril libre.</p>
+        </div>
+      </div>
+    </footer>
+  `
+}
+
+/** Fechas compactas: «30 nov – 30 dic» o «9 dic · solo ese día». */
+function shortDates(item: DatedCut, today: Date): string {
+  const text = describeCutDates(item.cut, today)
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+/** Etiqueta corta del estado para la columna/etiqueta del panel. */
+function shortStatus(item: DatedCut): string {
+  if (item.status === 'active') {
+    return item.daysLeft <= 1 ? 'Acaba hoy' : 'En curso'
+  }
+  if (item.daysToStart <= 0) {
+    return 'Hoy'
+  }
+  if (item.daysToStart === 1) {
+    return 'Mañana'
+  }
+  return item.daysToStart >= 60 ? `En ${Math.round(item.daysToStart / 30)} meses` : `En ${item.daysToStart} días`
+}
+
+function renderCut(item: DatedCut, today: Date, variant: 'a' | 'b'): string {
+  const lines = affectedLines([item])
+  const active = item.status === 'active'
+  const name = esc(formatCutName(item.cut.name))
+  const status = esc(shortStatus(item))
+  const statusLong = esc(cutStatusLabel(item))
+  const dates = esc(shortDates(item, today))
+
+  if (variant === 'b') {
+    return `
+      <article class="card tcut-b${active ? ' is-active' : ''}">
+        <div class="tcut-b-main">
+          <div class="tcut-b-head">
+            <h3 class="tcut-name">${name}</h3>
+            <span class="tcut-pill" title="${statusLong}">${status}</span>
+          </div>
+          <div class="tcut-b-lines">
+            ${lines
+              .map((line) => `
+                <span class="tcut-b-line">${lineChip(line.lineId, line.color, 'sm')}<span>${esc(
+                  line.towards.length > 0 ? `→ ${line.towards.join(', ')}` : 'Ambos sentidos',
+                )}</span></span>`)
+              .join('')}
+          </div>
+          <p class="tcut-dates">${icon('timetable')}<span>${dates}</span></p>
+        </div>
+      </article>
     `
   }
 
-  const status = `<span class="pill${item.status === 'active' ? ' is-warn' : ''}">${esc(cutStatusLabel(item))}</span>`
-
   return `
-    <div class="traffic-cut">
-      <div class="traffic-cut-head">
-        <strong class="traffic-cut-name">${esc(formatCutName(cut.name))}</strong>
-        ${status}
+    <article class="card tcut-a${active ? ' is-active' : ''}">
+      <div class="tcut-a-lines">
+        ${lines
+          .map((line) => `
+            <span class="tcut-a-line">${lineChip(line.lineId, line.color, 'sm')}<span class="tcut-a-towards">${esc(
+              line.towards.length > 0 ? `→ ${line.towards.join(', ')}` : 'Ambos sentidos',
+            )}</span></span>`)
+          .join('')}
       </div>
-      <p class="traffic-cut-dates">${esc(describeCutDates(cut, today))}</p>
-      ${lines}
-    </div>
+      <div class="tcut-a-main">
+        <h3 class="tcut-name">${name}</h3>
+        <p class="tcut-dates">${icon('timetable')}<span>${dates}</span></p>
+      </div>
+      <div class="tcut-a-status" title="${statusLong}">
+        ${icon(active ? 'warn' : 'clock')}
+        <span>${status}</span>
+      </div>
+    </article>
   `
-}
-
-/* ------------------------------------------------------------------ *
- * Utilidades de pintado                                                *
- * ------------------------------------------------------------------ */
-
-function chipFor(lineId: string): string {
-  return lineChip(lineId, state.network?.getLineColor(lineId) ?? '#173764', 'sm')
-}
-
-function sortedLineIds(impacts: LineImpact[]): string[] {
-  return Array.from(new Set(impacts.map((impact) => impact.lineId))).sort((left, right) =>
-    left.localeCompare(right, 'es', { numeric: true }),
-  )
 }

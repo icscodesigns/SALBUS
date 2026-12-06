@@ -9,147 +9,88 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import org.json.JSONObject;
-
-import java.util.ArrayList;
-import java.util.List;
+import org.json.JSONArray;
 
 /**
- * Puente entre la interfaz web y {@link FavouritesWidget}.
+ * Puente entre la interfaz web y {@link ShortcutWidget}.
  *
- * Hace dos cosas, una en cada sentido:
+ *  - {@code sync} baja las paradas guardadas con sus lineas y sentidos: es lo
+ *    unico entre lo que el selector del widget deja elegir.
  *
- *  - {@code sync} baja al widget la lista de paradas guardadas. El widget vive
- *    fuera de la WebView y no puede leer el localStorage, asi que la web le deja
- *    una copia ({@link WidgetStore}) cada vez que esa lista cambia.
- *
- *  - {@code pendingStop} sube la parada que se acaba de pulsar en el widget,
- *    para que la web abra su hoja de "Avisarme del proximo bus".
- *
- * Lo segundo se PREGUNTA, no se emite. Pulsar el widget suele traer la app
- * desde cero o desde segundo plano, y en los dos casos el aviso llegaria antes
- * de que la pagina tuviera oyentes: la parada se guarda aqui y la web la recoge
- * al arrancar y cada vez que vuelve a primer plano. El evento {@code openStop}
- * existe solo para el caso raro de que la app ya estuviera delante.
+ *  - {@code pendingShortcut} sube el acceso que se acaba de tocar, para que la
+ *    web empiece a seguir ese autobus. Se PREGUNTA en vez de emitirse porque el
+ *    toque suele traer la app desde cero, antes de que la pagina tenga oyentes;
+ *    el evento {@code openShortcut} solo cubre el caso de la app ya delante.
  */
 @CapacitorPlugin(name = "Widget")
 public class WidgetPlugin extends Plugin {
 
-    /**
-     * Parada pulsada que la web todavia no ha recogido.
-     *
-     * Estatica porque el intent puede llegar antes de que exista la instancia
-     * del plugin —arranque en frio— y porque girar el telefono destruye la
-     * actividad: en una instancia normal la parada se perderia por el camino.
-     */
-    private static volatile String pendingStopId = null;
+    /** Acceso tocado que la web aun no ha recogido (estatico: sobrevive a giros y arranques en frio). */
+    private static volatile JSObject pending = null;
 
     @Override
     public void load() {
-        // Arranque en frio: la parada viene en el intent que abrio la app.
         if (getActivity() != null) {
             capture(getActivity().getIntent());
         }
     }
 
-    /** La app ya estaba abierta (aunque fuera en segundo plano) y llega un intent nuevo. */
     @Override
     protected void handleOnNewIntent(Intent intent) {
         super.handleOnNewIntent(intent);
-
-        if (!capture(intent)) {
-            return;
+        if (capture(intent)) {
+            notifyListeners("openShortcut", new JSObject());
         }
-
-        JSObject payload = new JSObject();
-        payload.put("stopId", pendingStopId);
-        notifyListeners("openStop", payload);
     }
 
-    /**
-     * Guarda la parada del intent, si la trae.
-     *
-     * El extra se borra despues: sin eso, cualquier cosa que reconstruyera la
-     * actividad —girar el telefono, el sistema recuperandola de memoria— volveria
-     * a leer el mismo intent y abriria otra vez una hoja que ya se habia cerrado.
-     */
+    /** Guarda el acceso del intent y borra sus extras para no atenderlo dos veces. */
     private boolean capture(Intent intent) {
-        if (intent == null || !FavouritesWidget.ACTION_OPEN_STOP.equals(intent.getAction())) {
+        if (intent == null || !ShortcutWidget.ACTION_OPEN_SHORTCUT.equals(intent.getAction())) {
             return false;
         }
 
-        String stopId = intent.getStringExtra(FavouritesWidget.EXTRA_STOP_ID);
-        intent.removeExtra(FavouritesWidget.EXTRA_STOP_ID);
+        String stopId = intent.getStringExtra(ShortcutWidget.EXTRA_STOP_ID);
+        String lineId = intent.getStringExtra(ShortcutWidget.EXTRA_LINE_ID);
+        String directionKey = intent.getStringExtra(ShortcutWidget.EXTRA_DIRECTION_KEY);
+        intent.removeExtra(ShortcutWidget.EXTRA_STOP_ID);
+        intent.removeExtra(ShortcutWidget.EXTRA_LINE_ID);
+        intent.removeExtra(ShortcutWidget.EXTRA_DIRECTION_KEY);
 
-        if (stopId == null || stopId.isEmpty()) {
+        if (stopId == null || stopId.isEmpty() || lineId == null || lineId.isEmpty()) {
             return false;
         }
 
-        pendingStopId = stopId;
+        JSObject shortcut = new JSObject();
+        shortcut.put("stopId", stopId);
+        shortcut.put("lineId", lineId);
+        shortcut.put("directionKey", directionKey == null ? "" : directionKey);
+        pending = shortcut;
         return true;
     }
 
-    /**
-     * Entrega la parada pulsada en el widget Y la olvida: se lee una sola vez.
-     *
-     * Sin el borrado, volver a la app dias despues abriria la hoja de un toque
-     * que ya se atendio.
-     */
+    /** Entrega el acceso tocado Y lo olvida: se lee una sola vez. */
     @PluginMethod
-    public void pendingStop(PluginCall call) {
-        // Segunda pasada por el intent de la actividad: si por lo que fuera este
-        // plugin se hubiera creado despues de abrirse la app, `load()` no habria
-        // llegado a tiempo de leerlo y el toque en el widget se perderia.
-        if (pendingStopId == null && getActivity() != null) {
+    public void pendingShortcut(PluginCall call) {
+        if (pending == null && getActivity() != null) {
             capture(getActivity().getIntent());
         }
-
         JSObject ret = new JSObject();
-        ret.put("stopId", pendingStopId);
-        pendingStopId = null;
+        ret.put("shortcut", pending);
+        pending = null;
         call.resolve(ret);
     }
 
-    /**
-     * Sustituye las paradas del widget por estas y lo redibuja.
-     *
-     * Llega la lista COMPLETA, como en el resto del puente con la web: con altas
-     * y bajas sueltas bastaria un fallo para que el widget ensenara para siempre
-     * una parada que ya nadie tiene guardada.
-     */
+    /** Sustituye la lista de paradas que ofrece el selector y repinta los widgets. */
     @PluginMethod
     public void sync(PluginCall call) {
         JSArray incoming = call.getArray("stops");
-        List<WidgetStore.Stop> stops = new ArrayList<>();
-
-        if (incoming != null) {
-            try {
-                for (Object item : incoming.toList()) {
-                    JSONObject stop = item instanceof JSONObject
-                        ? (JSONObject) item
-                        : new JSONObject(String.valueOf(item));
-
-                    String id = stop.optString("id", "");
-                    if (id.isEmpty()) {
-                        continue;
-                    }
-
-                    stops.add(new WidgetStore.Stop(id, stop.optString("label", id)));
-                }
-            } catch (Exception error) {
-                call.reject("Lista de paradas no valida: " + error.getMessage());
-                return;
-            }
-        }
-
         try {
-            WidgetStore.writeStops(getContext(), stops);
-            FavouritesWidget.renderAll(getContext());
+            ShortcutStore.writeOptions(getContext(), incoming == null ? new JSONArray() : incoming);
+            ShortcutWidget.renderAll(getContext());
         } catch (Exception error) {
             call.reject("No se pudo actualizar el widget: " + error.getMessage());
             return;
         }
-
         call.resolve();
     }
 }

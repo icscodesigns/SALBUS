@@ -933,6 +933,18 @@
 
 .ig-se-card { --ig-from: translateY(0.6em) scale(0.98); animation-name: ig-in-17; }
 
+/* Encabezado informativo de Seguir, como el de Tráfico; la tarjeta baja debajo. */
+.ig-body > .ig-se-head {
+  position: absolute;
+  top: 0.8em;
+  left: 1em;
+  right: 1em;
+  --ig-from: translateY(0.4em);
+  animation-name: ig-in-17;
+}
+
+.ig--seguimiento .ig-track { top: 4.2em; }
+
 .ig-track-head {
   display: flex;
   align-items: center;
@@ -1330,6 +1342,13 @@
   font-weight: 800;
 }
 
+.ig-sched-day em {
+  float: right;
+  font-style: normal;
+  font-weight: 700;
+  color: var(--text-3);
+}
+
 .ig-sched-day i {
   font-style: normal;
   margin-left: 0.4em;
@@ -1355,6 +1374,12 @@
   font-size: 0.68em;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.ig-time.is-next {
+  background: var(--brand-600);
+  color: var(--on-brand);
+  box-shadow: 0 0 0 0.12em var(--info-soft);
 }
 
 .ig-time.is-first {
@@ -1396,7 +1421,8 @@
   margin-left: 0.4em;
 }
 
-.ig-key.is-first { background: var(--ok); margin-left: 0; }
+.ig-key.is-next { background: var(--brand-600); margin-left: 0; }
+.ig-key.is-first { background: var(--ok); }
 .ig-key.is-last { background: var(--warn); }
 
 /* ==================================================================

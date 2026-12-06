@@ -14,8 +14,9 @@
   </head>
   <body>
     <!--
-      Pantalla de carga de marca. Dura 1 s exacto: el icono entra, late una vez
-      y la barra de progreso se completa. Se retira desde main.ts cuando la app
+      Pantalla de carga de marca (opcion A, «Recorrido»). Dura 1 s exacto: el
+      autobus sube a su sitio mientras se dibuja una linea de ruta y sus paradas
+      se encienden una a una, la ultima en amarillo. Se retira desde main.ts cuando la app
       esta lista (y nunca antes de que termine la animacion, para que no parpadee).
     -->
     <div id="splash" class="splash" role="status" aria-live="polite">
@@ -24,7 +25,11 @@
       </div>
       <p class="splash-name">SALBUS</p>
       <p class="splash-tagline">Autobuses urbanos de Salamanca</p>
-      <div class="splash-track"><div class="splash-bar"></div></div>
+      <svg class="splash-route" viewBox="0 0 190 40" aria-hidden="true">
+        <path class="splash-route-base" d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" />
+        <path class="splash-route-line" d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" />
+        <circle cx="8" cy="30" r="6" /><circle cx="66" cy="16" r="6" /><circle cx="124" cy="16" r="6" /><circle cx="182" cy="30" r="6" />
+      </svg>
     </div>
 
     <div id="app"></div>

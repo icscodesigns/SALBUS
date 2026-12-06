@@ -103,6 +103,7 @@ public class BusTrackingService extends Service {
     public static final String EXTRA_INTERVAL = "intervalSeconds";
     public static final String EXTRA_VIBRATE = "vibrateOnApproach";
     public static final String EXTRA_TARGET = "busTarget";
+    public static final String EXTRA_WARN_MINUTES = "warnMinutes";
     public static final String EXTRA_JOB = "job";
     public static final String EXTRA_NOTIFICATION_ID = "notificationId";
 
@@ -320,6 +321,8 @@ public class BusTrackingService extends Service {
     private long intervalMs = 15_000L;
     private long backoffMs = BACKOFF_BASE_MS;
     private boolean vibrateOnApproach = true;
+    /** Minutos antes de la llegada a los que vibra (Ajustes: 3, 7 o 10). */
+    private int warnMinutes = VIBRATION_THRESHOLD_MINUTES;
 
     /**
      * Autobuses que ve pasar cada aviso antes de cerrarse.
@@ -384,6 +387,8 @@ public class BusTrackingService extends Service {
         long stopsAwayAt = 0L;
         /** Ultima busqueda, se salde con hallazgo o no. */
         long routeSweptAt = 0L;
+        /** Ultima vez que llegaron datos validos de la fuente (0 si aun no). */
+        long dataAt = 0L;
 
         Job(String id, String stopId, String stopName, String lineId, String destination) {
             this.id = id;
@@ -756,6 +761,7 @@ public class BusTrackingService extends Service {
         // objetivo y tambien el suelo que protege a la fuente oficial.
         intervalMs = Math.max(15, seconds) * 1000L;
         vibrateOnApproach = intent.getBooleanExtra(EXTRA_VIBRATE, true);
+        warnMinutes = Math.min(10, Math.max(1, intent.getIntExtra(EXTRA_WARN_MINUTES, VIBRATION_THRESHOLD_MINUTES)));
         targetBuses = Math.min(MAX_TARGET_BUSES, Math.max(1, intent.getIntExtra(EXTRA_TARGET, 1)));
 
         applyJobs(incoming == null ? new String[0] : incoming);
@@ -972,6 +978,7 @@ public class BusTrackingService extends Service {
         }
         intervalMs = Math.max(15, intent.getIntExtra(EXTRA_INTERVAL, 15)) * 1000L;
         vibrateOnApproach = intent.getBooleanExtra(EXTRA_VIBRATE, vibrateOnApproach);
+        warnMinutes = Math.min(10, Math.max(1, intent.getIntExtra(EXTRA_WARN_MINUTES, warnMinutes)));
         targetBuses = Math.min(MAX_TARGET_BUSES, Math.max(1, intent.getIntExtra(EXTRA_TARGET, targetBuses)));
 
         // Pulsar otra vez (o que el sistema reentregue el intent) no reinicia un
@@ -1270,6 +1277,9 @@ public class BusTrackingService extends Service {
         }
 
         backoffMs = BACKOFF_BASE_MS;
+        if (result.status == ArrivalsClient.STATUS_OK || result.status == ArrivalsClient.STATUS_EMPTY) {
+            job.dataAt = System.currentTimeMillis();
+        }
 
         ArrivalsClient.Arrival arrival =
             result.status == ArrivalsClient.STATUS_OK ? result.findLine(job.lineId) : null;
@@ -1308,7 +1318,7 @@ public class BusTrackingService extends Service {
             // Vibracion corta al entrar en los 3 minutos, una sola vez por
             // autobus: repetirla en cada consulta seria un zumbido cada 15 s.
             if (vibrateOnApproach && !job.warnedAt3 && followed >= 0
-                && followed <= VIBRATION_THRESHOLD_MINUTES) {
+                && followed <= warnMinutes) {
                 job.warnedAt3 = true;
                 vibrateShort();
             }
@@ -1324,23 +1334,23 @@ public class BusTrackingService extends Service {
 
             String where = job.whereText(System.currentTimeMillis());
             String nth = (job.skip + 1) + "º bus";
-            String title = job.skip > 0
+            String status = job.skip > 0
                 ? followed < 0
-                    ? "Línea " + job.lineId + " · " + nth + " sin estimación"
+                    ? nth + " sin estimación"
                     : followed <= 0
-                        ? "Línea " + job.lineId + " · " + nth + " llegando"
-                        : "Línea " + job.lineId + " · " + nth + " en " + followed + " min"
+                        ? nth + " llegando"
+                        : nth + " en " + followed + " min"
                 : minutes <= 0
-                    ? "Línea " + job.lineId + " · Llegando"
-                    : "Línea " + job.lineId + " · En " + minutes + " min";
+                    ? "Llegando"
+                    : "En " + minutes + " min";
 
             // A continuacion del tiempo: los minutos dicen cuando llega y las
             // paradas dicen si ese numero se puede creer.
             if (!where.isEmpty()) {
-                title = title + " · " + where;
+                status = status + " · " + where;
             }
 
-            update(job, slot, title, body(job));
+            update(job, slot, title(job), body(job, status));
             notifyUi(job, result.status, minutes, arrival.arriving);
             return false;
         }
@@ -1354,13 +1364,13 @@ public class BusTrackingService extends Service {
                 return registerBusPassed(job, slot);
             }
 
-            update(job, slot, "Línea " + job.lineId + " · sin paso previsto", body(job));
+            update(job, slot, title(job), body(job, "Sin paso previsto"));
             notifyUi(job, result.status, -1, false);
             return false;
         }
 
         // Un error de red no dice nada del autobus: no cuenta como ausencia.
-        update(job, slot, "Línea " + job.lineId + " · sin conexión", body(job));
+        update(job, slot, title(job), body(job, "Sin conexión"));
         notifyUi(job, result.status, -1, false);
         return false;
     }
@@ -1645,6 +1655,7 @@ public class BusTrackingService extends Service {
         intent.putExtra(EXTRA_NOTIFICATION_ID, summaryId);
         intent.putExtra(EXTRA_INTERVAL, (int) (intervalMs / 1000L));
         intent.putExtra(EXTRA_VIBRATE, vibrateOnApproach);
+        intent.putExtra(EXTRA_WARN_MINUTES, warnMinutes);
         intent.putExtra(EXTRA_TARGET, targetBuses);
 
         // requestCode propio por ranura y distinto del de "Detener", para que un
@@ -1669,8 +1680,16 @@ public class BusTrackingService extends Service {
      * decia nada, y la direccion aparecia dos veces: tras el nombre de la
      * parada y otra vez como contador.
      */
-    private String body(Job job) {
-        return job.destination + "\nActualizado a las " + clock();
+    private String body(Job job, String status) {
+        String updated = job.dataAt > 0
+            ? "Actualizado a las " + new SimpleDateFormat("HH:mm", new Locale("es", "ES")).format(new Date(job.dataAt))
+            : "Esperando datos…";
+        return status + "\n" + updated;
+    }
+
+    /** Titulo del aviso: linea y direccion («Línea 4 · Hacia Puente Ladrillo»). */
+    private String title(Job job) {
+        return "Línea " + job.lineId + " · " + job.destination;
     }
 
     /**
@@ -1781,7 +1800,7 @@ public class BusTrackingService extends Service {
             .setSmallIcon(R.drawable.ic_stat_salbus)
             .setContentTitle(title)
             .setStyle(new Notification.BigTextStyle().bigText(body))
-            .setContentText(body.replace('\n', ' '))
+            .setContentText(body.replace("\n", " · "))
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -1820,7 +1839,7 @@ public class BusTrackingService extends Service {
     private Notification buildForegroundNotification() {
         if (!jobs.isEmpty()) {
             Job first = jobs.get(0);
-            return buildNotification(first, "Línea " + first.lineId + " · actualizando…", first.destination);
+            return buildNotification(first, title(first), body(first, "Actualizando…"));
         }
 
         return buildMonitorNotification();
@@ -1859,7 +1878,7 @@ public class BusTrackingService extends Service {
             .setSmallIcon(R.drawable.ic_stat_salbus)
             .setContentTitle(title)
             .setStyle(new Notification.BigTextStyle().bigText(body))
-            .setContentText(body.replace('\n', ' '))
+            .setContentText(body.replace("\n", " · "))
             .setContentIntent(openAppIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)

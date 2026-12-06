@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Widget de accesos directos parada > linea.
+
+    Redimensionable: un hueco por cada celda de ancho, de 2 (2x1) a 4 (4x1 o
+    4x2). Los huecos libres se rellenan desde el propio widget (boton Anadir),
+    asi que la configuracion al colocarlo es opcional; mantener pulsado >
+    Personalizar abre la misma lista para cambiar o quitar accesos.
+    updatePeriodMillis="0": su contenido solo cambia cuando alguien lo edita.
+-->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="110dp"
+    android:minHeight="40dp"
+    android:minResizeWidth="110dp"
+    android:minResizeHeight="40dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:maxResizeWidth="420dp"
+    android:maxResizeHeight="200dp"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/widget_shortcuts_a"
+    android:previewImage="@mipmap/ic_launcher"
+    android:description="@string/widget_description"
+    android:configure="com.icuas.salbus.ShortcutPickerActivity"
+    android:widgetFeatures="reconfigurable|configuration_optional"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen" />

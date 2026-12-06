@@ -69,6 +69,15 @@ export default defineConfig({
           'Accept-Language': 'es-ES,es;q=0.9',
         },
       },
+      // Cortes de trafico del Ayuntamiento: la fuente no manda CORS, asi que en
+      // `npm run dev` se pide por aqui (en Android va directa con CapacitorHttp).
+      '/api/traffic-cuts': {
+        target: 'https://opendata.aytosalamanca.es',
+        changeOrigin: true,
+        secure: true,
+        rewrite: () =>
+          '/datosabiertos/catalogo/dataset/888e10b0-ec06-4c5c-a09b-d204af56edc6/resource/9d395296-d9a8-4488-8290-d6d7160a141f/download/cortes_trafico.geojson',
+      },
     },
   },
   /*

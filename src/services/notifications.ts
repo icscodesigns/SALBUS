@@ -120,16 +120,15 @@ export async function showTrackingNotification(payload: TrackingNotification): P
   const where = payload.stopsAway ? ` · ${payload.stopsAway}` : ''
   const clock = payload.updatedAt.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
 
-  // Cuatro datos y ninguno repetido: linea y tiempo en el titulo, direccion y
-  // hora de la ultima actualizacion en el cuerpo. El nombre de la parada sobra,
-  // porque ya se eligio al crear el aviso.
+  // Linea y direccion en el titulo; tiempo, paradas y hora de los ultimos datos
+  // recibidos en el cuerpo. El nombre de la parada sobra: se eligio al crear el aviso.
   try {
     await LocalNotifications.schedule({
       notifications: [
         {
           id: payload.id,
-          title: `Línea ${payload.lineId} · ${eta}${where}`,
-          body: `${payload.destination}\nActualizado a las ${clock}${suffix}`,
+          title: `Línea ${payload.lineId} · ${payload.destination}`,
+          body: `${eta}${where}\nActualizado a las ${clock}${suffix}`,
           channelId: CHANNEL_ID,
           smallIcon: SMALL_ICON,
           ongoing: true,

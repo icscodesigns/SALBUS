@@ -1,4 +1,4 @@
-import { getClientHealth, MIN_REQUEST_SPACING_MS } from './services/arrivals'
+import { getClientHealth } from './services/arrivals'
 import { describeArrivalDetail, type ArrivalDetailKind } from './services/arrival-parser'
 import {
   nearestStops,
@@ -10,45 +10,31 @@ import {
 import {
   describeStopsAway,
   locateBus,
-  ROUTE_SCAN_MAX_MINUTES,
-  ROUTE_FIX_MAX_AGE_MS,
-  ROUTE_WINDOW_STOPS,
-  stopsAwayFrom,
 } from './services/bus-position'
 import {
   currentDayType,
   estimateArrivalsFromSchedule,
   SCHEDULE_ESTIMATE_ERROR_MINUTES,
 } from './services/schedule'
-import {
-  describeScheduleOrigin,
-  formatAge as formatFeedAge,
-  MIN_DAYS_LEFT,
-  REFRESH_EVERY_MS,
-  scheduleOriginWarning,
-} from './services/gtfs-feed'
+import { describeScheduleOrigin, scheduleOriginWarning } from './services/gtfs-feed'
 import {
   APP_VERSION,
-  AUTO_CYCLE_MS,
-  FRESHNESS,
   ARRIVALS_PREVIEW,
   ARRIVALS_STALE_MS,
   favouriteLabel,
   formatMinutesClock,
   isFavourite,
   isWithinWindow,
-  MAX_TRACKING_JOBS,
   MAX_TRACKING_SKIP,
   parseClockToMinutes,
   PUNCTUALITY_ENABLED,
   ROUTE_PLANNER_ENABLED,
   state,
-  TRACKING_INTERVAL_SECONDS,
   type MonitorTrace,
   summariseMonitor,
   trackingBusTarget,
   TRACKING_BUS_TARGET_MAX,
-  TRACKING_WARN_MINUTES,
+  TRACKING_WARN_OPTIONS,
   type InfoSection,
   type MonitorJob,
   type MonitorRow,
@@ -67,7 +53,20 @@ import type {
 } from './types'
 import { renderLegalNotice, renderLegalSettings, renderLegalSheet } from './legal'
 import { igGuide, isIgTab, renderInfographic } from './infographics'
-import { renderTrafficCutsNotice, renderTrafficCutsSection } from './traffic-view'
+import { HOLIDAY_SOURCES, holidayOn, holidaysRefreshing, holidaysUpdatedAt } from './services/holidays'
+import { homeTrafficSummary, renderTrafficCutsSection, trafficCutsInfo, trafficCutsPhase, type AffectedLine } from './traffic-view'
+import { DESIGN } from './design'
+import { AT_STOP_METERS, formatDistance, trackingWindow, type TrackingRow, type TrackingWindow } from './services/bus-geo'
+import { lineFix } from './services/tracking-live'
+import {
+  formatInterval,
+  isRecommended,
+  pendingRefreshChange,
+  REFRESH_DEFINITIONS,
+  refreshDefinition,
+  refreshIntervalMs,
+} from './services/refresh-config'
+import { beginPickerFrame, renderPicker, renderPickerOverlay, type PickerOption } from './picker'
 import {
   arrivalTone,
   emptyState,
@@ -82,7 +81,7 @@ import {
   liveMinutes,
   notice,
   renderEta,
-  syncDot,
+  skeletonRow,
 } from './ui'
 
 /* ------------------------------------------------------------------ *
@@ -126,6 +125,20 @@ export function describeArrival(stopId: string, lineId: string): string {
   }
 
   return `Línea ${lineId}`
+}
+
+/**
+ * Nombre de un autobús en la lista de una parada: solo hacia dónde va
+ * («Dirección Buenos Aires»); el número ya lo dice el distintivo. Si la línea
+ * pasa por la parada en más de un sentido y no se sabe cuál, el nombre de la
+ * línea.
+ */
+function arrivalDirection(stopId: string, lineId: string): string {
+  const directions = state.network?.getDirectionsThroughStop(stopId, lineId).filter((direction) => !direction.partial) ?? []
+  if (directions.length === 1) {
+    return `Dirección ${directions[0].destination.replace(/\s*\(\d+\)\s*$/, '')}`
+  }
+  return lineOf(lineId)?.title ?? `Línea ${lineId}`
 }
 
 function feedOf(stopId: string): StopFeed | undefined {
@@ -222,37 +235,104 @@ function skipLabel(job: TrackingJob): string {
  * mirar a la calle equivocada.
  */
 export function trackingStopsAway(job: TrackingJob): number | null {
-  // El que se deja pasar es el más adelantado, y es a ese al que encuentra la
-  // búsqueda: contar paradas diría dónde está el autobús que NO se sigue.
-  if (job.skip > 0) {
+  return trackingLive(job)?.window.stopsAway ?? null
+}
+
+/** Lo que sabe el panel de Seguir de un aviso: el recorrido y dónde va su autobús. */
+export interface TrackingLiveView {
+  direction: LineDirection
+  stops: NetworkStop[]
+  window: TrackingWindow
+  /** Autobús seguido, si la fuente lo identifica. */
+  vehicleId: string | null
+  /** Cuándo se obtuvo su posición. */
+  fixAt: number | null
+}
+
+/** Último panel con el autobús situado, por aviso. */
+const lastTrackingWindow = new Map<string, { window: TrackingWindow, fixAt: number | null, vehicleId: string | null }>()
+
+/** Una posición de hace más de esto ya no sitúa al autobús: se dice que se busca. */
+const TRACKING_FIX_MAX_AGE_MS = 3 * 60_000
+
+/**
+ * Seguimiento por POSICIÓN, no por paradas consultadas.
+ *
+ * El sistema anterior pedía los tiempos de las ocho paradas anteriores a la
+ * tuya y deducía por cuál iba el autobús: ocho consultas por vuelta contra una
+ * fuente que admite una cada dos segundos, y aun así llegaba tarde. Ahora se
+ * identifica el autobús que viene a tu parada (la consulta de tu parada dice
+ * cuál es) y se sigue su posición GPS (una consulta por línea), proyectada
+ * sobre el recorrido para medir lo que le falta hasta cada parada.
+ */
+export function trackingLive(job: TrackingJob): TrackingLiveView | null {
+  const network = state.network
+  if (!network || !job.directionKey) {
+    return null
+  }
+  const direction = network.directionByKey.get(job.directionKey)
+  if (!direction) {
+    return null
+  }
+  const stops = direction.stops
+  const targetIndex = stops.findIndex((stop) => stop.stopId === job.stopId)
+  if (targetIndex < 0) {
     return null
   }
 
-  // Con la app cerrada quien mira las paradas anteriores es el servicio nativo,
-  // así que al volver a abrirla su recuento es más nuevo que cualquier cosa que
-  // se pueda deducir aquí. Se descarta en cuanto envejece: un autobús en marcha
-  // deja de estar donde estaba, y repetir "a dos paradas" pasado ese tiempo es
-  // afirmar algo que ya no consta.
-  const fromService = state.trackingStopsAway[job.id]
-  if (fromService && Date.now() - fromService.at <= ROUTE_FIX_MAX_AGE_MS) {
-    return fromService.stopsAway
+  const arrival = trackingArrival(job)
+  const vehicleId = arrival?.vehicleId ?? null
+  let bus: { lat: number, lon: number } | null = null
+  let fixAt: number | null = null
+
+  if (vehicleId) {
+    const fix = lineFix(job.lineId)
+    const vehicle = fix?.vehicles.find((item) => item.vehicleId === vehicleId)
+    if (fix && vehicle) {
+      bus = vehicle
+      fixAt = fix.at
+    }
+    // La consulta de la parada también trae la posición: vale mientras llega
+    // la primera de la línea, o si la línea deja de publicarlas.
+    if (arrival && typeof arrival.lat === 'number' && typeof arrival.lon === 'number'
+      && (fixAt === null || arrival.observedAt > fixAt)) {
+      bus = { lat: arrival.lat, lon: arrival.lon }
+      fixAt = arrival.observedAt
+    }
   }
 
-  if (!job.directionKey || !state.network) {
-    return null
+  if (fixAt !== null && Date.now() - fixAt > TRACKING_FIX_MAX_AGE_MS) {
+    bus = null
+    fixAt = null
   }
 
-  const window = state.network.getDirectionWindow(
-    job.directionKey,
-    job.stopId,
-    ROUTE_WINDOW_STOPS + 1,
-  )
-
-  if (window.length === 0) {
-    return null
+  // Si no hay posición utilizable, la distancia que da la propia consulta de tu
+  // parada: con ella también se sitúa al autobús sobre el recorrido.
+  const fromSource = arrival && typeof arrival.distanceMeters === 'number' && Date.now() - arrival.observedAt <= TRACKING_FIX_MAX_AGE_MS
+    ? arrival.distanceMeters
+    : null
+  let window = trackingWindow(stops, targetIndex, bus, 5, 3, fromSource)
+  if (fixAt === null && fromSource !== null) {
+    fixAt = arrival?.observedAt ?? null
   }
 
-  return stopsAwayFrom(window.length, locateBusInWindow(window, job.lineId))
+  // Y si en esta vuelta no hay nada (la consulta se está renovando), se sigue
+  // enseñando lo último bueno durante un rato: las distancias no parpadean.
+  const memo = lastTrackingWindow.get(job.id)
+  if (window.busIndex !== null) {
+    lastTrackingWindow.set(job.id, { window, fixAt, vehicleId })
+  } else if (memo && memo.fixAt !== null && Date.now() - memo.fixAt <= TRACKING_FIX_MAX_AGE_MS) {
+    window = memo.window
+    fixAt = memo.fixAt
+  }
+
+  return {
+    direction,
+    stops,
+    window,
+    vehicleId: vehicleId ?? memo?.vehicleId ?? null,
+    fixAt: window.busIndex !== null ? fixAt : null,
+  }
 }
 
 export { describeStopsAway } from './services/bus-position'
@@ -282,7 +362,7 @@ const TABS: TabDefinition[] = [
   { id: 'seguimiento', label: 'Seguir', iconName: 'route' },
   { id: 'monitor', label: 'Puntualidad', iconName: 'chart' },
   { id: 'trafico', label: 'Tráfico', iconName: 'warn' },
-  { id: 'info', label: 'Info', iconName: 'info' },
+  { id: 'info', label: 'Horarios', iconName: 'timetable' },
 ]
 
 /**
@@ -306,11 +386,12 @@ const TAB_TITLES: Record<TabId, string> = {
   seguimiento: 'Seguir',
   monitor: 'Puntualidad',
   trafico: 'Tráfico',
-  info: 'Info',
+  info: 'Horarios',
   ajustes: 'Ajustes',
 }
 
 export function renderApp(): string {
+  beginPickerFrame()
   return `
     <div class="app-shell">
       ${renderTopbar()}
@@ -322,6 +403,8 @@ export function renderApp(): string {
     ${renderHelpDialog()}
     ${renderStopDialog()}
     ${renderUpdateDialog()}
+    ${renderPickerOverlay()}
+    ${renderRefreshDialog()}
     ${renderToast()}
   `
 }
@@ -332,15 +415,23 @@ function renderTopbar(): string {
 
   const subtitle = state.refreshQueueLabel
     ?? (state.lastRefreshAt ? `Actualizado ${formatAge(state.lastRefreshAt)}` : 'Sin datos todavía')
+  const age = shortAge(state.lastRefreshAt)
 
   return `
     <header class="topbar">
       <div class="topbar-mark"><img src="/favicon.svg" alt="" /></div>
       <div class="topbar-copy">
         <h1 class="topbar-title">${esc(TAB_TITLES[state.tab] ?? 'SALBUS')}</h1>
-        <p class="topbar-sub">${esc(subtitle)}</p>
       </div>
       <div class="topbar-actions">
+        <button
+          class="icon-btn topbar-refresh${busy ? ' is-spinning' : ''}"
+          type="button"
+          data-action="refresh"
+          aria-label="Actualizar ahora. ${esc(subtitle)}"
+          title="${esc(subtitle)}"
+          ${busy ? 'disabled' : ''}
+        >${icon('refresh')}<span class="topbar-age" aria-hidden="true">${esc(age)}</span></button>
         ${
           // Cada pestaña lleva su propia infografía: el botón abre la de la
           // pestaña en la que estás. Ajustes no tiene.
@@ -355,13 +446,6 @@ function renderTopbar(): string {
             : ''
         }
         <button
-          class="icon-btn${busy ? ' is-spinning' : ''}"
-          type="button"
-          data-action="refresh"
-          aria-label="Actualizar ahora"
-          ${busy ? 'disabled' : ''}
-        >${icon('refresh')}</button>
-        <button
           class="icon-btn${state.tab === 'ajustes' ? ' is-current' : ''}"
           type="button"
           data-action="tab"
@@ -374,12 +458,33 @@ function renderTopbar(): string {
   `
 }
 
+/** «16 s», «3 min», «2 h»: la edad de los datos en el botón de actualizar. */
+function shortAge(at: number | null): string {
+  if (!at) {
+    return '—'
+  }
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000))
+  if (seconds < 60) {
+    return `${seconds} s`
+  }
+  const minutes = Math.round(seconds / 60)
+  return minutes < 60 ? `${minutes} min` : `${Math.round(minutes / 60)} h`
+}
+
 function renderTabbar(): string {
   const trackingActive = state.trackings.some((job) => job.active)
+  const tabs = visibleTabs()
+  const current = Math.max(0, tabs.findIndex((tab) => tab.id === state.tab))
+
+  // La pastilla azul es UN solo elemento que se desliza hasta la pestaña
+  // activa (transform), en vez de encenderse y apagarse en cada botón.
+  // Fuera de las pestañas (Ajustes) no se ve.
+  const onTab = tabs.some((tab) => tab.id === state.tab)
 
   return `
-    <nav class="tabbar" aria-label="Secciones">
-      ${visibleTabs().map((tab) => {
+    <nav class="tabbar" aria-label="Secciones" style="--tab-n:${tabs.length};--tab-i:${current}">
+      <span class="tabbar-pill${onTab ? '' : ' is-hidden'}" aria-hidden="true"></span>
+      ${tabs.map((tab) => {
         const isCurrent = tab.id === state.tab
         const dot = tab.id === 'seguimiento' && trackingActive ? '<span class="tab-dot"></span>' : ''
         return `
@@ -464,23 +569,29 @@ function renderUpdateDialog(): string {
   /** Ni a medias ni, si es obligatoria, en ningun momento. */
   const closable = !busy && !mandatory
 
+  /** La descarga llena el propio boton (opcion A): sin barra aparte. */
+  const fill = update.phase === 'downloading'
+    ? `<span class="update-fill${update.percent < 0 ? ' is-indeterminate' : ''}" style="width:${
+        update.percent >= 0 ? update.percent : 100
+      }%"></span>`
+    : ''
+
   return `
     <div class="modal-backdrop"></div>
-    <section class="modal" role="dialog" aria-modal="true" aria-label="Hay una versión nueva">
+    <section class="modal update-sheet" role="dialog" aria-modal="true" aria-label="Hay una versión nueva">
+      <span class="update-grab" aria-hidden="true"></span>
       <div class="update-head">
-        ${icon('refresh')}
+        <span class="update-appicon" aria-hidden="true"><img src="/icon-mark.svg" alt="" /></span>
         <div class="update-copy">
           <strong>${mandatory ? 'Actualización obligatoria' : 'Hay una versión nueva'}</strong>
-          <span>SALBUS v${esc(update.release.versionName)} · compilación ${update.release.versionCode}</span>
-          <span>Tienes la v${esc(state.installed.versionName)} · compilación ${state.installed.versionCode}</span>
+          <span>SALBUS v${esc(update.release.versionName)} está lista para descargar</span>
         </div>
-        ${
-          mandatory
-            ? ''
-            : `<button class="mini-btn" type="button" data-action="dismiss-update" aria-label="Ahora no" ${
-                busy ? 'disabled' : ''
-              }>${icon('close')}</button>`
-        }
+      </div>
+
+      <div class="update-versions">
+        <span>Tienes<b>v${esc(state.installed.versionName)}</b></span>
+        ${icon('chevron')}
+        <span class="is-new">Nueva<b>v${esc(update.release.versionName)}</b></span>
       </div>
 
       ${
@@ -494,11 +605,11 @@ function renderUpdateDialog(): string {
 
       ${
         needsPermission
-          ? `<p class="update-hint">Android pide tu permiso para instalar aplicaciones fuera de Play Store.
-             Se concede una sola vez, desde los ajustes del sistema.</p>`
-          : `<p class="update-hint">Al instalar, Android enseña una pantalla de advertencia: pulsa
-             <strong>Instalar de todos modos</strong>. Es segura, va firmada con la misma clave.
-             Tus paradas, avisos e historial se conservan.</p>`
+          ? `<p class="update-hint">${icon('info')}<span>Android pide tu permiso para instalar aplicaciones
+             fuera de Play Store. Se concede una sola vez, desde los ajustes del sistema.</span></p>`
+          : `<p class="update-hint">${icon('info')}<span>Android te pedirá confirmar: pulsa
+             <strong>Instalar de todos modos</strong>. Va firmada con la misma clave y tus paradas,
+             avisos e historial se conservan.</span></p>`
       }
 
       ${update.error ? notice('error', update.error) : ''}
@@ -509,26 +620,16 @@ function renderUpdateDialog(): string {
             ? `<button class="btn btn-primary btn-block" type="button" data-action="open-install-settings">
                  Conceder permiso
                </button>`
-            : `<button class="btn btn-primary btn-block" type="button" data-action="run-update" ${
+            : `<button class="btn btn-primary btn-block update-run" type="button" data-action="run-update" ${
                 busy ? 'disabled' : ''
-              }>${esc(updateButtonLabel())}</button>`
+              }>${fill}<span class="update-run-label">${esc(updateButtonLabel())}</span></button>`
         }
       </div>
 
       ${
         !closable
           ? ''
-          : `<button class="btn btn-secondary btn-block" type="button" data-action="dismiss-update">
-               Ahora no
-             </button>`
-      }
-
-      ${
-        update.phase === 'downloading'
-          ? `<div class="update-bar"><span style="width:${
-              update.percent >= 0 ? update.percent : 100
-            }%" class="${update.percent < 0 ? 'is-indeterminate' : ''}"></span></div>`
-          : ''
+          : `<button class="update-later" type="button" data-action="dismiss-update">Ahora no</button>`
       }
     </section>
   `
@@ -562,9 +663,9 @@ function renderBooting(): string {
 
   return `
     <p class="text-muted">${esc(state.bootPhase)}</p>
-    <div class="skeleton skeleton-row"></div>
-    <div class="skeleton skeleton-row"></div>
-    <div class="skeleton skeleton-row"></div>
+    ${skeletonRow()}
+    ${skeletonRow()}
+    ${skeletonRow()}
   `
 }
 
@@ -582,26 +683,8 @@ function renderBooting(): string {
  * en el mismo sitio donde se administran.
  */
 function renderInicio(): string {
-  const now = new Date()
-  const favourites = state.favourites
-
   return `
-    <section class="hero">
-      <div class="hero-top">
-        <div>
-          <p class="hero-clock" data-live-clock>${esc(formatClock(now))}</p>
-          <p class="hero-date">${esc(formatLongDate(now))}</p>
-        </div>
-        ${icon('bus')}
-      </div>
-      <div class="hero-stats">
-        <div class="hero-stat"><strong>${favourites.length}</strong><span>Paradas</span></div>
-        <div class="hero-stat"><strong>${state.trackings.length}</strong><span>Seguimientos</span></div>
-        ${PUNCTUALITY_ENABLED ? `<div class="hero-stat"><strong>${state.monitors.length}</strong><span>Monitorizaciones</span></div>` : ''}
-      </div>
-    </section>
-
-    ${renderTrafficCutsNotice()}
+    ${renderHero()}
 
     ${state.trackings
       .filter((job) => job.active)
@@ -612,6 +695,169 @@ function renderInicio(): string {
 
     ${renderFavourites()}
   `
+}
+
+/** Correo para contar errores y proponer mejoras (Ajustes › Ayuda). */
+const SUPPORT_EMAIL = 'icscodesigns@gmail.com'
+
+/** Tarjeta virtual del operador: se abre fuera de la app, en el navegador. */
+export const VIRTUAL_CARD_URL = 'https://recargas.salamancadetransportes.com/login'
+
+/** Cuántas líneas afectadas caben en la etiqueta de cortes antes de resumir. */
+const HERO_CUT_LINES = 3
+
+/**
+ * El panel informativo de Inicio: hora, paradas guardadas, la etiqueta de
+ * cortes de tráfico (líneas afectadas y su sentido) y el acceso a la tarjeta
+ * virtual. Dos maquetaciones (`DESIGN.hero`) con el mismo contenido.
+ *
+ * La tarjeta virtual es un enlace con `target="_blank"`: el dominio de
+ * recargas no está en `allowNavigation`, así que Android lo abre en el
+ * navegador del teléfono y la app no se pierde.
+ */
+function renderHero(): string {
+  const now = new Date()
+  const favourites = state.favourites.length
+  const clock = `
+    <p class="hero-clock" data-live-clock>${esc(formatClock(now))}</p>
+    <p class="hero-date">${esc(formatLongDate(now))}</p>
+  `
+  const cardLink = (extra: string, label: string) => `
+    <a class="${extra}" href="${VIRTUAL_CARD_URL}" target="_blank" rel="noopener noreferrer"
+       aria-label="Tarjeta virtual: abre la web de recargas en el navegador">${icon('card')}<span>${label}</span></a>`
+
+  if (DESIGN.hero === 'b') {
+    return `
+      <section class="hero hero-b" aria-label="Resumen">
+        <div class="hero-b-top">
+          <span class="hero-bus">${icon('bus')}</span>
+          <div class="hero-b-copy">
+            ${clock}
+            <span class="hero-b-count">${favourites} ${favourites === 1 ? 'parada' : 'paradas'}</span>
+          </div>
+          ${cardLink('hero-b-card', 'Tarjeta<br>virtual')}
+        </div>
+        <div class="hero-b-cuts">${renderHeroCuts('b')}</div>
+      </section>
+    `
+  }
+
+  // Solo el NÚMERO de cortes que afectan a líneas: el detalle está en Tráfico.
+  const cuts = heroCutCount()
+  const cutsLabel = cuts.count === null ? 'Cortes' : cuts.count === 1 ? 'Corte de tráfico' : 'Cortes de tráfico'
+  const cutsValue = cuts.count === null ? '—' : String(cuts.count)
+  const cutsAria = cuts.count === null
+    ? 'Cortes de tráfico: sin datos. Abrir Tráfico'
+    : `${cuts.count} ${cuts.count === 1 ? 'corte afecta' : 'cortes afectan'} a líneas de autobús. Ver detalles en Tráfico`
+
+  if (DESIGN.heroCuts === 'b') {
+    return `
+      <section class="hero hero-a hero-c" aria-label="Resumen">
+        <div class="hero-top">
+          <div>${clock}</div>
+          <span class="hero-bus">${icon('bus')}</span>
+        </div>
+        <div class="hero-c-row">
+          <div class="hero-c-item">${icon('pin')}<strong>${favourites}</strong><span>${favourites === 1 ? 'parada' : 'paradas'}</span></div>
+          <button class="hero-c-item hero-c-cuts${cuts.tone}" type="button" data-action="tab" data-tab="trafico" aria-label="${esc(cutsAria)}">
+            ${icon('warn')}<strong>${esc(cutsValue)}</strong><span>${cuts.count === 1 ? 'corte' : 'cortes'}</span>
+          </button>
+          ${cardLink('hero-c-item hero-c-card', 'Tarjeta')}
+        </div>
+      </section>
+    `
+  }
+
+  return `
+    <section class="hero hero-a" aria-label="Resumen">
+      <div class="hero-top">
+        <div>${clock}</div>
+        <span class="hero-bus">${icon('bus')}</span>
+      </div>
+      <div class="hero-twin is-three">
+        <button class="hero-stat hero-twin-btn" type="button" data-action="hero-stops" aria-label="${favourites} ${favourites === 1 ? 'parada guardada' : 'paradas guardadas'}. Ir a Mis paradas">
+          <strong>${favourites}</strong><span>${favourites === 1 ? 'Parada' : 'Paradas'}</span>
+        </button>
+        <button class="hero-stat hero-twin-btn hero-twin-cuts${cuts.tone}" type="button" data-action="tab" data-tab="trafico" aria-label="${esc(cutsAria)}">
+          <strong>${esc(cutsValue)}</strong><span>${esc(cutsLabel)}</span>
+        </button>
+        ${renderHeroDay(now)}
+      </div>
+      ${cardLink('hero-a-card', 'Tarjeta virtual')}
+    </section>
+  `
+}
+
+/**
+ * Casilla del estado del servicio: horario normal (diario, de lunes a viernes)
+ * u horario especial (fin de semana o festivo oficial en Salamanca), que es lo
+ * que decide qué horario llevan los autobuses.
+ */
+function renderHeroDay(now: Date): string {
+  const holiday = holidayOn(now)
+  const weekday = now.getDay()
+  const kind = holiday ? 'festivo' : weekday === 0 || weekday === 6 ? 'finde' : 'normal'
+  const value = kind === 'normal' ? 'Normal' : 'Especial'
+  const detail = kind === 'festivo' ? 'Festivo' : kind === 'finde' ? 'Fin de semana' : 'Diario'
+  return `
+    <button class="hero-stat hero-twin-btn hero-twin-day is-${kind}" type="button" data-action="tab" data-tab="info"
+      aria-label="${esc(`Estado: horario ${value.toLowerCase()} (${detail.toLowerCase()}). Ver horarios`)}"
+      title="${esc(holiday ? holiday.name : '')}">
+      <em>Estado</em><strong>${esc(value)}</strong><span>${esc(detail)}</span>
+    </button>`
+}
+
+/** Cortes que afectan a alguna línea, para la casilla de Inicio (`null` sin datos). */
+function heroCutCount(): { count: number | null, tone: string } {
+  if (trafficCutsPhase() !== 'ok') {
+    return { count: null, tone: '' }
+  }
+  const { cuts } = homeTrafficSummary()
+  return { count: cuts, tone: cuts > 0 ? ' is-lit' : ' is-clear' }
+}
+
+/** La etiqueta de cortes del panel de Inicio: líneas afectadas y hacia dónde van. */
+function renderHeroCuts(variant: 'a' | 'b'): string {
+  const phase = trafficCutsPhase()
+  const { cuts, lines } = homeTrafficSummary()
+  const details = `<div class="hero-cuts-foot"><button class="hero-cuts-btn" type="button" data-action="tab" data-tab="trafico">Ver detalles</button></div>`
+
+  let title: string
+  let body = ''
+  let tone = ''
+
+  if (phase !== 'ok') {
+    title = phase === 'loading' ? 'Consultando cortes de tráfico…' : 'Cortes de tráfico: sin datos'
+  } else if (lines.length === 0) {
+    title = 'Ninguna línea afectada por cortes'
+    tone = ' is-clear'
+  } else {
+    tone = ' is-lit'
+    title = variant === 'b'
+      ? 'Cortes de tráfico en tus líneas'
+      : `${cuts} ${cuts === 1 ? 'corte afecta' : 'cortes afectan'} a`
+    const shown = lines.slice(0, HERO_CUT_LINES)
+    const rest = lines.length - shown.length
+    body = `
+      <ul class="hero-cuts-list">
+        ${shown.map((line) => renderHeroCutLine(line)).join('')}
+      </ul>
+      ${rest > 0 ? `<p class="hero-cuts-more">y ${rest} ${rest === 1 ? 'línea más' : 'líneas más'}</p>` : ''}
+    `
+  }
+
+  return `
+    <div class="hero-cuts${tone}">
+      <p class="hero-cuts-title">${icon(tone === ' is-clear' ? 'check' : 'warn')}<span>${esc(title)}</span></p>
+      ${body}
+      ${details}
+    </div>
+  `
+}
+
+function renderHeroCutLine(line: AffectedLine): string {
+  const towards = line.towards.length > 0 ? line.towards.join(', ') : 'ambos sentidos'
+  return `<li class="hero-cuts-line" title="${esc(`Línea ${line.lineId} hacia ${towards}`)}">${lineChip(line.lineId, line.color, 'sm')}<span>${esc(`→ ${towards}`)}</span></li>`
 }
 
 /* ------------------------------------------------------------------ *
@@ -757,7 +1003,7 @@ function renderFavourites(): string {
   }
 
   return `
-    <div class="section-head">
+    <div class="section-head" id="mis-paradas">
       <h2>Mis paradas</h2>
       <button class="btn btn-secondary btn-sm" type="button" data-action="tab" data-tab="buscar">
         ${icon('plus')} Añadir
@@ -787,12 +1033,22 @@ function renderTrackingBanner(tracking: TrackingJob): string {
     ? `Autobús ${Math.min(tracking.busesSeen + 1, target)} de ${target} · `
     : '')
 
-  // Dónde viene el autobús, con la misma detección que dibuja el recorrido.
-  const stopsAway = describeStopsAway(trackingStopsAway(tracking))
+  // Dónde viene el autobús: lo mismo que dibuja el panel de Seguir (su posición
+  // sobre el recorrido), resumido en una línea.
+  const away = trackingLive(tracking)?.window
+  const where = away && away.stopsAway !== null
+    ? [
+        away.stopsAway === 0 ? 'En tu parada' : describeStopsAway(away.stopsAway).replace(/^a/, 'A'),
+        away.targetMeters !== null && away.stopsAway > 0 ? formatDistance(away.targetMeters) : '',
+      ].filter(Boolean).join(' · ')
+    : ''
 
   return `
-    <section class="card" data-key="tracking-${esc(tracking.id)}">
-      ${renderTrackingHead(tracking, arrival, progress, stopsAway)}
+    <section class="card trk-banner" data-key="tracking-${esc(tracking.id)}">
+      ${renderTrackingHead(tracking, arrival, progress, where)}
+      <button class="trk-banner-more" type="button" data-action="tab" data-tab="seguimiento">
+        ${icon('route')} Ver el recorrido
+      </button>
     </section>
   `
 }
@@ -860,122 +1116,255 @@ function renderTrackingHead(
 }
 
 /**
- * Un aviso entero, tal y como se ve en la pestaña Seguir.
- *
- * Es la fusión de lo que antes eran dos funciones: el aviso decía cuánto falta y
- * "ver por dónde viene" dibujaba el recorrido. Eran la misma pregunta partida en
- * dos, y encima competían por el único turno disponible en la cola de consultas.
+ * Un aviso entero, tal y como se ve en la pestaña Seguir: la cabecera con la
+ * línea, tu parada y los minutos, y el panel de seguimiento (las cinco paradas
+ * anteriores a la tuya, la tuya y las tres siguientes, con lo que le falta al
+ * autobús hasta cada una). Dos diseños, según `DESIGN.tracking`.
  */
 function renderTrackingCard(tracking: TrackingJob): string {
   const arrival = trackingArrival(tracking)
-  const target = trackingBusTarget()
-  const progress = skipLabel(tracking) + (target > 1
-    ? `Autobús ${Math.min(tracking.busesSeen + 1, target)} de ${target} · `
-    : '')
-  const stopsAway = describeStopsAway(trackingStopsAway(tracking))
+  const live = trackingLive(tracking)
+
+  if (!tracking.directionKey || !live) {
+    return `
+      <section class="card" data-key="tracking-${esc(tracking.id)}">
+        ${renderTrackingHead(tracking, arrival, skipLabel(tracking), '', true)}
+        <div class="card-body">${notice(
+          'info',
+          'Por esta parada pasa la línea en los dos sentidos y este aviso no fijó ninguno, así que no se puede saber por dónde viene. Vuelve a crearlo para elegir el sentido.',
+        )}</div>
+      </section>
+    `
+  }
+
+  return DESIGN.tracking === 'a'
+    ? renderTrackingA(tracking, arrival, live)
+    : renderTrackingB(tracking, arrival, live)
+}
+
+/** «pasado», «aquí», «450 m», o «·» si todavía no se sabe dónde va el autobús. */
+function trackingDistanceText(meters: number | null): string {
+  if (meters === null) {
+    return ''
+  }
+  if (meters < -AT_STOP_METERS) {
+    return `${formatDistance(-meters)} atrás`
+  }
+  if (Math.abs(meters) <= AT_STOP_METERS) {
+    return 'aquí'
+  }
+  return formatDistance(meters)
+}
+
+/** Pie del panel: de cuándo es la posición, o que se está buscando el autobús. */
+function trackingFoot(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
+  if (live.fixAt !== null) {
+    return `<p class="trk-foot"><span class="trk-live-dot" aria-hidden="true"></span>Posición en directo · ${esc(
+      formatAge(live.fixAt),
+    )}${live.vehicleId ? ` · autobús #${esc(live.vehicleId)}` : ''}</p>`
+  }
+  const why = !arrival
+    ? 'Esperando el próximo autobús de esta línea.'
+    : !live.vehicleId
+      ? 'La web del operador no dice qué autobús es: solo se conoce el tiempo de llegada.'
+      : 'Buscando la posición del autobús…'
+  return `<p class="trk-foot">${esc(tracking.skip > 0 ? `${why} Sigues al ${tracking.skip + 1}º autobús.` : why)}</p>`
+}
+
+/** Fila extra cuando el autobús va por detrás de la primera parada del panel. */
+function trackingFarRow(live: TrackingLiveView): string {
+  const first = live.window.rows[0]
+  const busIndex = live.window.busIndex
+  if (busIndex === null || !first || busIndex >= first.index) {
+    return ''
+  }
+  const stop = live.stops[busIndex]
+  const target = live.window.rows.find((row) => row.isTarget)
+  return `
+    <li class="trk-far">
+      ${icon('bus')}
+      <span>El autobús va por <strong>${esc(stop?.stopName ?? 'el recorrido')}</strong>${
+        live.window.stopsAway !== null ? `, a ${live.window.stopsAway} paradas` : ''
+      }${target?.meters != null ? ` (${esc(formatDistance(target.meters))})` : ''}</span>
+    </li>
+  `
+}
+
+/* ---- Opción A · Recorrido vertical ---- */
+
+function renderTrackingA(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
+  const towards = live.direction.destination
+  const progress = skipLabel(tracking)
+  const sub = `${progress}Hacia ${towards}${live.vehicleId ? ` · bus #${live.vehicleId}` : ''}`
+
+  const busIndex = live.window.busIndex
+  const lastRow = live.window.rows.length - 1
+  const farBus = busIndex !== null && live.window.rows.length > 0 && busIndex < live.window.rows[0].index
+  const rows = live.window.rows.map((row, position) => {
+    const stop = live.stops[row.index]
+    // El carril se parte en dos mitades por fila: lo ya recorrido por el
+    // autobús (hasta donde está) va discontinuo y lo que le queda, continuo.
+    const topDone = busIndex !== null && row.index <= busIndex
+    const bottomDone = busIndex !== null && row.index < busIndex
+    const showTop = position > 0 || farBus
+    const showBottom = position < lastRow
+    const passed = row.meters !== null && row.meters < -AT_STOP_METERS && !row.isBusHere
+    const classes = [
+      'trk-row',
+      passed ? 'is-passed' : '',
+      row.isBusHere ? 'is-bus' : '',
+      row.isTarget ? 'is-target' : '',
+    ].filter(Boolean).join(' ')
+    const note = row.isTarget
+      ? ' · tu parada'
+      : row.isBusHere
+        ? live.window.busFraction > 0 ? ' · acaba de salir' : ' · aquí está'
+        : ''
+    const distance = trackingDistanceText(row.meters)
+
+    return `
+      <li class="${classes}">
+        <span class="trk-rail" aria-hidden="true">${
+          showTop ? `<span class="trk-seg is-top${topDone ? ' is-done' : ''}"></span>` : ''
+        }${
+          showBottom ? `<span class="trk-seg is-bottom${bottomDone ? ' is-done' : ''}"></span>` : ''
+        }${
+          row.isBusHere
+            ? `<span class="trk-bus">${icon('bus')}</span>`
+            : '<span class="trk-dot"></span>'
+        }</span>
+        <span class="trk-name">${esc(stop?.stopName ?? row.stopId)}<span class="trk-note">${esc(note)}</span></span>
+        <span class="trk-dist">${esc(distance)}</span>
+      </li>
+    `
+  }).join('')
 
   return `
-    <section class="card" data-key="tracking-${esc(tracking.id)}">
-      ${renderTrackingHead(tracking, arrival, progress, stopsAway, true)}
-      <div class="card-body">
-        ${
-          (tracking.skip > 0
-            ? `<p class="text-tiny">Sigues al ${tracking.skip + 1}º autobús: el que se ve en el recorrido es el primero, que dejarás pasar.</p>`
-            : '') + renderTrackingRoute(tracking)
-        }
+    <section class="card trk-a" data-key="tracking-${esc(tracking.id)}">
+      <div class="trk-a-head">
+        ${lineChip(tracking.lineId, lineColor(tracking.lineId), 'lg')}
+        <div class="trk-a-copy">
+          <h2 class="card-title">${esc(tracking.stopName)}</h2>
+          <p class="card-sub is-wrap">${esc(sub)}</p>
+        </div>
+        <div class="trk-a-eta">${
+          arrival
+            ? `${renderEta(arrival)}<span class="trk-a-clock">${esc(arrival.estimatedClock)}</span>`
+            : '<span class="eta-unit">buscando…</span>'
+        }</div>
+      </div>
+      <ol class="trk-tl" aria-label="Paradas del recorrido">
+        ${trackingFarRow(live)}
+        ${rows}
+      </ol>
+      ${trackingFoot(tracking, arrival, live)}
+      <div class="trk-actions">
+        ${renderSkipButton(tracking)}
+        <button class="btn btn-ghost btn-sm is-danger" type="button" data-action="stop-tracking" data-tracking="${esc(
+          tracking.id,
+        )}">${icon('close')} Dejar de seguir</button>
       </div>
     </section>
   `
 }
 
-/**
- * Las paradas anteriores, con el autobús situado en una de ellas.
- *
- * Solo se puede dibujar sabiendo el sentido, porque las paradas anteriores solo
- * existen dentro de un recorrido concreto. Un aviso creado antes de la fusión en
- * una parada por la que la línea pasa en los dos sentidos puede no tenerlo:
- * entonces se dice, en vez de dejar un hueco que parece un fallo.
- */
-function renderTrackingRoute(tracking: TrackingJob): string {
-  const network = state.network
-  if (!network) {
-    return ''
+/* ---- Opción B · Barra de progreso ---- */
+
+function renderTrackingB(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
+  const { window } = live
+  const target = window.rows.find((row) => row.isTarget)
+  const first = window.rows[0]
+  const span = target && first ? Math.max(1, target.index - first.index) : 1
+
+  // Avance dentro del panel: 0 = primera parada que se ve, 1 = tu parada.
+  let progress = 0
+  if (window.busIndex !== null && first && target) {
+    progress = Math.max(0, Math.min(1, (window.busIndex + window.busFraction - first.index) / span))
+  }
+  const percent = Math.round(progress * 100)
+  const minutes = arrival ? liveMinutes(arrival) : null
+  const arriving = arrival ? arrival.status === 'arriving' || (minutes ?? 1) <= 0 : false
+
+  const facts = [
+    window.targetMeters !== null ? `A ${formatDistance(window.targetMeters)}` : '',
+    window.stopsAway !== null ? `${window.stopsAway} ${window.stopsAway === 1 ? 'parada' : 'paradas'}` : '',
+  ].filter(Boolean).join(' · ')
+
+  const dots = first && target
+    ? window.rows
+      .filter((row) => row.index < target.index)
+      .map((row) => `<span class="trk-b-pt" style="left:${((row.index - first.index) / span) * 100}%"></span>`)
+      .join('')
+    : ''
+
+  const listRow = (row: TrackingRow): string => {
+    const stop = live.stops[row.index]
+    const offset = target ? row.index - target.index : 0
+    const passed = row.meters !== null && row.meters < -AT_STOP_METERS && !row.isBusHere
+    const distance = row.isTarget
+      ? [trackingDistanceText(row.meters), minutes !== null ? (arriving ? 'llegando' : `${minutes} min`) : '']
+        .filter(Boolean).join(' · ')
+      : row.isBusHere
+        ? 'el bus está aquí'
+        : trackingDistanceText(row.meters)
+    return `
+      <li class="trk-b-row${passed ? ' is-passed' : ''}${row.isBusHere ? ' is-bus' : ''}${row.isTarget ? ' is-target' : ''}">
+        <span class="trk-b-n" aria-hidden="true">${row.isTarget ? '●' : offset > 0 ? `+${offset}` : `−${-offset}`}</span>
+        <span class="trk-b-name">${esc(stop?.stopName ?? row.stopId)}</span>
+        <span class="trk-b-dist">${esc(distance)}</span>
+      </li>
+    `
   }
 
-  if (!tracking.directionKey) {
-    return notice(
-      'info',
-      'Por esta parada pasa la línea en los dos sentidos y este aviso no fijó ninguno, así que no se puede saber por dónde viene. Vuelve a crearlo para elegir el sentido.',
-    )
-  }
-
-  const windowStops = network.getDirectionWindow(
-    tracking.directionKey,
-    tracking.stopId,
-    ROUTE_WINDOW_STOPS,
-  )
-
-  if (windowStops.length === 0) {
-    return notice('warn', 'No se pudo reconstruir el recorrido de esta línea.')
-  }
-
-  // Misma regla que usa la notificación para contar paradas: una sola
-  // implementación, o la tarjeta y el aviso situarían el autobús en sitios
-  // distintos con los mismos datos delante.
-  const busIndex = locateBusInWindow(windowStops, tracking.lineId)
+  const beforeRows = window.rows.filter((row) => !target || row.index <= target.index)
+  const afterRows = window.rows.filter((row) => target && row.index > target.index)
 
   return `
-    <div class="timeline">
-      ${windowStops
-        .map((stop, index) => {
-          const feed = feedOf(stop.stopId)
-          const arrival = feed?.arrivals
-            .filter((item) => item.lineId === tracking.lineId)
-            .sort((left, right) => liveMinutes(left) - liveMinutes(right))[0]
-
-          const isTarget = stop.stopId === tracking.stopId
-          const isBus = index === busIndex
-          const classes = [isTarget ? 'is-target' : '', isBus ? 'is-bus' : ''].filter(Boolean).join(' ')
-
-          // Un hueco en el recorrido puede significar dos cosas MUY distintas, y
-          // hasta ahora las dos se pintaban con la misma raya:
-          //
-          //  - «todavía no se ha mirado esa parada», que es un dato que falta;
-          //  - «ya se ha mirado y por ahí no viene ningún autobús de esta línea
-          //    ahora mismo», que es una respuesta completa.
-          //
-          // Confundirlas hace leer un recorrido correcto como una app rota: de
-          // noche, o en una línea con poca frecuencia, lo normal es que casi
-          // todas las paradas estén miradas y vacías. La raya se queda para eso
-          // —hay respuesta, no hay paso— y lo no consultado se marca aparte.
-          const consultada = feed !== undefined && feed.status !== 'error'
-          const eta = arrival
-            ? liveMinutes(arrival) <= 0
-              ? 'aquí'
-              : `${liveMinutes(arrival)} min`
-            : consultada
-              ? '—'
-              : '·'
-          const porQue = arrival
-            ? ''
-            : consultada
-              ? 'Consultada: ahora mismo no consta ningún autobús de esta línea'
-              : 'Todavía sin consultar'
-
-          return `
-            <div class="timeline-stop ${classes}">
-              <div class="timeline-rail"><span class="timeline-dot"></span></div>
-              <span class="timeline-name">${esc(stop.stopName)}</span>
-              <span class="timeline-eta${arrival ? '' : consultada ? ' is-none' : ' is-pending'}"${
-                porQue ? ` title="${esc(porQue)}" aria-label="${esc(porQue)}"` : ''
-              }>${esc(eta)}</span>
-              ${syncDot(feed, state.stopSync[stop.stopId])}
-            </div>
-          `
-        })
-        .join('')}
-    </div>
-    ${renderSyncLegend()}
+    <section class="trk-b" data-key="tracking-${esc(tracking.id)}">
+      <div class="trk-b-hero">
+        <div class="trk-b-top">
+          ${lineChip(tracking.lineId, lineColor(tracking.lineId), 'lg')}
+          <div class="trk-b-copy">
+            <h2 class="trk-b-title">${esc(tracking.stopName)}</h2>
+            <p class="trk-b-sub">${esc(`${skipLabel(tracking)}Hacia ${live.direction.destination}`)}</p>
+            ${facts ? `<p class="trk-b-facts">${esc(facts)}</p>` : ''}
+          </div>
+          <div class="trk-b-ring" style="--p:${percent}%" role="img" aria-label="${esc(
+            minutes === null ? 'Sin tiempo de llegada' : arriving ? 'Llegando' : `${minutes} minutos`,
+          )}">
+            <div class="trk-b-ring-in">${
+              minutes === null
+                ? '<span class="trk-b-ring-unit">—</span>'
+                : arriving
+                  ? '<b class="trk-b-ring-now">Ya</b>'
+                  : `<b>${minutes}</b><span class="trk-b-ring-unit">min</span>`
+            }</div>
+          </div>
+        </div>
+        <div class="trk-b-bar" aria-hidden="true">
+          <span class="trk-b-line"></span>
+          <span class="trk-b-fill" style="width:${percent}%"></span>
+          ${dots}
+          ${window.busIndex !== null ? `<span class="trk-b-bus" style="left:${percent}%">${icon('bus')}</span>` : ''}
+          <span class="trk-b-target"></span>
+        </div>
+      </div>
+      <div class="card trk-b-list">
+        <ol class="trk-b-ol" aria-label="Paradas del recorrido">
+          ${trackingFarRow(live)}
+          <li class="trk-b-group" role="presentation">Antes de tu parada</li>
+          ${beforeRows.map(listRow).join('')}
+          ${afterRows.length > 0 ? `<li class="trk-b-group" role="presentation">Después</li>${afterRows.map(listRow).join('')}` : ''}
+        </ol>
+        ${trackingFoot(tracking, arrival, live)}
+        <div class="trk-actions">
+          ${renderSkipButton(tracking)}
+          <button class="btn btn-ghost btn-sm is-danger" type="button" data-action="stop-tracking" data-tracking="${esc(
+            tracking.id,
+          )}">${icon('close')} Dejar de seguir</button>
+        </div>
+      </div>
+    </section>
   `
 }
 
@@ -1018,12 +1407,13 @@ function renderBuscar(): string {
   }
 
   return `
-    <div class="screen-intro">
-      <h2>Buscar parada</h2>
-      <p>Por su nombre o su línea, por cercanía a donde estás, o señalándola en el mapa.</p>
-    </div>
+    ${renderTabHeader(
+      'search',
+      'Buscar parada',
+      'Por su nombre o su línea, por cercanía a donde estás, o señalándola en el mapa.',
+    )}
 
-    <div class="segmented" role="tablist">
+    <div class="segmented is-tall" role="tablist">
       ${renderSegment('parada', 'Parada', 'search')}
       ${renderSegment('mapa', 'Mapa', 'map')}
       ${renderSegment('cerca', 'Cerca', 'pin')}
@@ -1050,13 +1440,8 @@ function renderSegment(mode: string, label: string, iconName: string): string {
 }
 
 /**
- * El buscador de paradas, con el texto y la línea en la MISMA pantalla.
- *
- * Antes eran dos modos separados, "Nombre" y "Línea", y había que decidir cuál
- * antes de escribir nada: quien sabía el nombre no podía acotar por línea, y
- * quien elegía línea se comía el recorrido entero sin poder filtrarlo. Son la
- * misma búsqueda —encontrar una parada— así que ahora es una sola y los dos
- * campos se combinan:
+ * El buscador de paradas: un solo panel, siempre desplegado, con el nombre de
+ * la parada, la línea y el sentido. Los tres se combinan:
  *
  *  - Solo texto → paradas de toda la red que casan con lo escrito.
  *  - Solo línea (y sentido) → su recorrido, numerado en orden.
@@ -1073,72 +1458,51 @@ function renderSearchByStop(): string {
   const line = network.lineById.get(state.search.lineId) ?? null
   const direction = line?.directions.find((item) => item.key === state.search.directionKey) ?? null
 
-  return `
-    <label class="field">
-      <span class="sr-only">Nombre o código de parada</span>
-      <input
-        class="input"
-        id="stop-query"
-        type="search"
-        inputmode="search"
-        placeholder="Ej. Gran Vía, Canalejas, 103…"
-        value="${esc(state.search.query)}"
-        autocomplete="off"
-      />
-    </label>
+  const byLine = state.search.stopBy === 'linea'
 
-    ${renderLineFilter(line, direction)}
-    ${renderSearchResults(query, line, direction)}
+  return `
+    <section class="card search-panel" aria-label="Buscar una parada">
+      <div class="search-by" role="tablist" aria-label="Cómo buscar">
+        <button class="search-by-item" type="button" role="tab" data-action="search-stop-by" data-by="parada" aria-selected="${!byLine}">${icon('search')}<span>Por parada</span></button>
+        <button class="search-by-item" type="button" role="tab" data-action="search-stop-by" data-by="linea" aria-selected="${byLine}">${icon('route')}<span>Por línea</span></button>
+      </div>
+      ${byLine ? renderSearchLinePickers(line) : renderSearchBox()}
+    </section>
+
+    ${
+      byLine
+        ? line
+          ? renderSearchResults('', line, direction)
+          : emptyState('route', 'Elige una línea', 'Verás todas sus paradas; con el sentido, en el orden en que pasa el autobús.')
+        : renderSearchResults(query, null, null)
+    }
   `
 }
 
-/**
- * El filtro de línea, plegado mientras no se use.
- *
- * Desplegado siempre eran dos desplegables ocupando sitio por delante de los
- * resultados para la búsqueda más común, que es escribir un nombre. Plegado
- * ocupa una línea y dice en ella qué filtro hay puesto, así que nunca se filtra
- * sin saberlo.
- *
- * Que esté abierto o cerrado lo lleva el estado y no un `<details>` del
- * navegador: el repintado es incremental y quita los atributos que ya no están
- * en el HTML nuevo, así que un `open` puesto por el navegador se perdía en el
- * siguiente latido del reloj y el panel se cerraba solo cada segundo.
- */
-function renderLineFilter(line: TransitLine | null, direction: LineDirection | null): string {
-  const open = state.search.lineFilterOpen || Boolean(line)
-  const summary = direction
-    ? `Línea ${line?.lineId ?? ''} · ${directionLabel(direction)}`
-    : line
-      ? `Línea ${line.lineId} · elige sentido`
-      : 'Acotar por línea'
-
+function renderSearchBox(): string {
   return `
-    <div class="line-filter${open ? ' is-open' : ''}">
-      <button class="line-filter-head" type="button" data-action="toggle-line-filter" aria-expanded="${open}">
-        ${icon('route')}
-        <span class="line-filter-label${line ? ' is-on' : ''}">${esc(summary)}</span>
-        ${icon('chevronDown')}
-      </button>
-      ${
-        open
-          ? `<div class="line-filter-body">
-              ${renderLineSelect()}
-              ${renderDirectionSelect()}
-              ${
-                line
-                  ? `<button class="btn btn-secondary btn-sm btn-block" type="button" data-action="clear-line-filter">
-                       ${icon('close')} Quitar el filtro de línea
-                     </button>`
-                  : ''
-              }
-            </div>`
-          : ''
-      }
-    </div>
-  `
+      <label class="search-box">
+        ${icon('search')}
+        <span class="sr-only">Nombre o número de parada</span>
+        <input
+          class="search-box-input"
+          id="stop-query"
+          type="search"
+          inputmode="search"
+          placeholder="Nombre o número de parada"
+          value="${esc(state.search.query)}"
+          autocomplete="off"
+        />
+      </label>`
 }
 
+function renderSearchLinePickers(line: TransitLine | null): string {
+  return `
+      <div class="search-panel-pickers">
+        ${renderLineSelect()}
+        ${line ? renderDirectionSelect() : ''}
+      </div>`
+}
 /** Lo que sale de combinar el texto escrito con la línea y el sentido elegidos. */
 function renderSearchResults(
   query: string,
@@ -1228,22 +1592,11 @@ function renderSearchNearby(): string {
   // corto, distinto de localizar: decir aquí "buscando tu ubicación…" prometía
   // una búsqueda que puede no llegar a empezar.
   if (geo.checkingService && !geo.location) {
-    return `
-      <section class="card"><div class="card-body">
-        <div class="skeleton skeleton-row"></div>
-        <p class="text-tiny">Comprobando el servicio de ubicación del dispositivo…</p>
-      </div></section>
-    `
+    return renderNearbyLoading('Comprobando la ubicación del teléfono…')
   }
 
   if (geo.locating && !geo.location) {
-    return `
-      <section class="card"><div class="card-body">
-        <div class="skeleton skeleton-row"></div>
-        <div class="skeleton skeleton-row"></div>
-        <p class="text-tiny">Buscando tu ubicación…</p>
-      </div></section>
-    `
+    return renderNearbyLoading('Buscando las paradas que tienes al lado…')
   }
 
   if (!geo.location) {
@@ -1282,31 +1635,49 @@ function renderSearchNearby(): string {
     <div class="result-list">
 
       ${nearby
-        .map((entry, index) => {
-          const lines = state.network?.getLinesForStop(entry.stop.stopId) ?? []
-          return `
-            <button class="result-item" type="button" data-action="select-stop" data-stop="${esc(
-              entry.stop.stopId,
-            )}" aria-selected="${state.search.selectedStopId === entry.stop.stopId}">
-              <span class="nearby-rank">${index + 1}</span>
-              <span class="result-copy">
-                <span class="result-name">${esc(entry.stop.stopName)}</span>
-                <span class="result-meta">${esc(formatMeters(entry.meters))} · ${esc(
-                  formatWalk(entry.minutes),
-                )} andando · parada ${esc(entry.stop.stopId)}</span>
-                <span class="chip-row">
-                  ${lines
-                    .slice(0, 8)
-                    .map((line) => lineChip(line.lineId, line.color, 'sm'))
-                    .join('')}
-                </span>
-              </span>
-              ${icon('chevron')}
-            </button>
-          `
-        })
+        .map((entry, index) => renderStopResult(
+          entry.stop,
+          index + 1,
+          `${formatMeters(entry.meters)} · ${formatWalk(entry.minutes)} andando · parada ${entry.stop.stopId}`,
+        ))
         .join('')}
     </div>
+  `
+}
+
+/**
+ * Carga de «Cerca»: un radar que late sobre tu posición y, debajo, la forma de
+ * la lista que está por llegar con un brillo que la recorre.
+ */
+function renderNearbyLoading(text: string): string {
+  return `
+    <section class="card nearby-loading" role="status" aria-live="polite">
+      <div class="nearby-radar" aria-hidden="true">
+        <span class="nearby-radar-wave"></span>
+        <span class="nearby-radar-wave"></span>
+        <span class="nearby-radar-wave"></span>
+        <span class="nearby-radar-dot">${icon('pin')}</span>
+      </div>
+      <p class="nearby-loading-text">${esc(text)}</p>
+      <div class="nearby-ghosts" aria-hidden="true">
+        <span class="nearby-ghost"><i></i><b></b></span>
+        <span class="nearby-ghost"><i></i><b></b></span>
+        <span class="nearby-ghost"><i></i><b></b></span>
+      </div>
+    </section>
+  `
+}
+
+/** Panel de «falta la ubicación»: dibujo, qué pasa y un botón que lleva al sitio. */
+function renderLocationPanel(title: string, text: string, actions: string, foot = ''): string {
+  return `
+    <section class="card location-panel">
+      <div class="location-panel-art" aria-hidden="true">${icon('pin')}</div>
+      <h3 class="location-panel-title">${esc(title)}</h3>
+      <p class="location-panel-text">${esc(text)}</p>
+      <div class="location-panel-actions">${actions}</div>
+      ${foot ? `<p class="location-panel-foot">${esc(foot)}</p>` : ''}
+    </section>
   `
 }
 
@@ -1328,48 +1699,39 @@ function renderLocationPrompt(): string {
   // enciende, al volver a la app; el botón de reintentar está por si el sistema
   // tarda en dar el interruptor por encendido.
   if (blocked === 'service') {
-    return `
-      <section class="card"><div class="card-body">
-        ${notice(
-          'warn',
-          geo.error
-            ?? 'La ubicación del teléfono está apagada. Es un interruptor del sistema, no de SALBUS: hasta que se encienda no hay forma de saber qué paradas tienes al lado.',
-        )}
-        <button class="btn btn-primary btn-block" type="button" data-action="open-location-settings">
-          ${icon('pin')} Activar la ubicación del teléfono
+    return renderLocationPanel(
+      'Activa la ubicación',
+      'La ubicación del teléfono está apagada. Enciéndela para ver las paradas que tienes al lado.',
+      `<button class="btn btn-primary btn-block" type="button" data-action="open-location-settings">
+          ${icon('pin')} Activar la ubicación
         </button>
         <button class="btn btn-secondary btn-block" type="button" data-action="locate">
-          ${icon('crosshair')} Ya está activada, buscar paradas
-        </button>
-        <p class="text-tiny">
-          Al volver a SALBUS con la ubicación encendida, la búsqueda empieza sola.
-        </p>
-      </div></section>
-    `
+          ${icon('crosshair')} Ya está activada
+        </button>`,
+      'Al volver a SALBUS con la ubicación encendida, la búsqueda empieza sola.',
+    )
   }
 
-  return `
-    <section class="card"><div class="card-body">
-      ${
-        geo.error
-          ? notice('error', geo.error)
-          : `<p class="card-sub is-wrap">Para enseñarte las paradas que tienes al lado, la aplicación
-               necesita saber dónde estás. La ubicación no sale del teléfono ni se guarda.</p>`
-      }
-      ${
-        blocked === 'permission'
-          ? `<button class="btn btn-primary btn-block" type="button" data-action="open-location-settings">
-               ${icon('pin')} Abrir los permisos de SALBUS
-             </button>
-             <button class="btn btn-secondary btn-block" type="button" data-action="locate">
-               ${icon('crosshair')} Volver a intentarlo
-             </button>`
-          : `<button class="btn btn-primary btn-block" type="button" data-action="locate">
-               ${icon('crosshair')} Usar mi ubicación
-             </button>`
-      }
-    </div></section>
-  `
+  if (blocked === 'permission') {
+    return renderLocationPanel(
+      'Permite la ubicación',
+      geo.error ?? 'SALBUS no tiene permiso para usar tu ubicación. Concédelo en los ajustes de la app.',
+      `<button class="btn btn-primary btn-block" type="button" data-action="open-location-settings">
+          ${icon('settings')} Abrir los permisos de SALBUS
+        </button>
+        <button class="btn btn-secondary btn-block" type="button" data-action="locate">
+          ${icon('crosshair')} Volver a intentarlo
+        </button>`,
+    )
+  }
+
+  return renderLocationPanel(
+    'Paradas cerca de ti',
+    geo.error ?? 'Usa tu ubicación para ver las paradas que tienes al lado. No sale del teléfono ni se guarda.',
+    `<button class="btn btn-primary btn-block" type="button" data-action="locate">
+        ${icon('crosshair')} Usar mi ubicación
+      </button>`,
+  )
 }
 
 /**
@@ -1383,69 +1745,62 @@ function renderLineSelect(): string {
     return ''
   }
 
-  return `
-    <label class="field">
-      <span>Línea</span>
-      <select class="select" data-action="pick-search-line">
-        <option value="" ${state.search.lineId ? '' : 'selected'}>Seleccionar</option>
-        ${network.lines
-          .map(
-            (line) =>
-              `<option value="${esc(line.lineId)}" ${
-                line.lineId === state.search.lineId ? 'selected' : ''
-              }>${esc(line.name)}</option>`,
-          )
-          .join('')}
-      </select>
-    </label>
-  `
+  return renderPicker({
+    id: 'search-line',
+    action: 'pick-search-line',
+    label: 'Línea',
+    title: 'Elige la línea',
+    iconName: 'route',
+    value: state.search.lineId,
+    placeholder: 'Elige una línea',
+    options: lineOptions(network.lines),
+  })
 }
 
 function renderDirectionSelect(): string {
   const line = state.network?.lineById.get(state.search.lineId) ?? null
 
-  return `
-    <label class="field">
-      <span>Sentido</span>
-      <select class="select" data-action="pick-search-direction" ${line ? '' : 'disabled'}>
-        <option value="" ${state.search.directionKey ? '' : 'selected'}>Seleccionar</option>
-        ${(line?.directions ?? [])
-          .map(
-            (item) =>
-              `<option value="${esc(item.key)}" ${
-                item.key === state.search.directionKey ? 'selected' : ''
-              }>${esc(directionLabel(item))}</option>`,
-          )
-          .join('')}
-      </select>
-    </label>
-  `
+  return renderPicker({
+    id: 'search-direction',
+    action: 'pick-search-direction',
+    label: 'Sentido',
+    title: 'Elige el sentido',
+    iconName: 'chevron',
+    value: state.search.directionKey,
+    placeholder: line ? 'Elige un sentido' : 'Primero elige una línea',
+    options: directionOptions(line?.directions ?? []),
+    disabled: !line,
+  })
 }
 
+/**
+ * Buscar › Mapa, paso a paso: primero solo la línea; elegida la línea aparece
+ * el sentido; elegido el sentido, el mapa se abre a pantalla completa con su
+ * recorrido y sus autobuses en directo. Tocar el rótulo de arriba del mapa lo
+ * cierra y devuelve al primer paso.
+ */
 function renderSearchByMap(): string {
   const network = state.network
   if (!network) {
     return ''
   }
 
-  const direction = network.directionByKey.get(state.search.directionKey) ?? null
-  const ready = Boolean(state.search.lineId && state.search.directionKey && direction)
-  const expanded = state.search.mapExpanded
+  const line = network.lineById.get(state.search.lineId) ?? null
+  const direction = line ? network.directionByKey.get(state.search.directionKey) ?? null : null
 
   return `
-    ${renderLineSelect()}
-    ${renderDirectionSelect()}
-
-    ${renderMapShell(direction ? directionLabel(direction) : 'Todas las paradas de la red')}
-    <p class="text-tiny">
-      ${
-        !ready
-          ? 'Las paradas de la red van AGRUPADAS: cada círculo dice cuántas hay dentro y se abre al tocarlo o al acercar el mapa. Dibujar las 349 de golpe dejaba el mapa arrastrándose al moverlo.'
-          : expanded
-            ? 'Toca una parada para ver su ficha; cierra el mapa con la ✕ para volver al buscador.'
-            : 'Toca una parada del mapa para ver su ficha, o pulsa “Ampliar” para verlo a pantalla completa.'
-      }
-    </p>
+    <section class="card search-panel map-steps" aria-label="Elegir recorrido">
+      ${renderLineSelect()}
+      ${line ? `<div class="map-step-in">${renderDirectionSelect()}</div>` : ''}
+    </section>
+    <p class="text-tiny map-steps-hint">${
+      !line
+        ? 'Elige una línea y su sentido: verás el recorrido en el mapa, con sus paradas y los autobuses que circulan ahora.'
+        : !direction
+          ? 'Ahora elige el sentido.'
+          : 'Toca el rótulo de arriba del mapa para cerrarlo y elegir otra línea.'
+    }</p>
+    ${direction && line ? renderMapShell(directionLabel(direction), line) : ''}
   `
 }
 
@@ -1453,9 +1808,22 @@ function renderSearchByMap(): string {
  * El contenedor del mapa es SIEMPRE el mismo nodo, tanto encajado como a
  * pantalla completa: Leaflet vive dentro (`data-morph="skip"`) y moverlo de
  * sitio obligaria a reconstruir el mapa entero en cada cambio.
+ *
+ * Con `line` (Buscar › Mapa) el rótulo de la pantalla completa es un botón:
+ * dice qué recorrido se ve y, al tocarlo, cierra el mapa.
  */
-function renderMapShell(caption: string): string {
+function renderMapShell(caption: string, line?: TransitLine): string {
   const expanded = state.search.mapExpanded
+
+  const captionHtml = line
+    ? `
+        <button class="map-caption is-button" type="button" data-action="map-back"
+          aria-label="${esc(`Línea ${line.lineId}, ${caption}. Cerrar el mapa y elegir otra línea`)}">
+          ${lineChip(line.lineId, line.color, 'sm')}
+          <span class="map-caption-text">${esc(caption)}</span>
+          ${icon('chevronDown')}
+        </button>`
+    : `<div class="map-caption">${esc(caption)}</div>`
 
   return `
     <div class="map-shell${expanded ? ' is-expanded' : ''}${
@@ -1467,10 +1835,11 @@ function renderMapShell(caption: string): string {
       ${
         expanded
           ? `
-        <div class="map-caption">${esc(caption)}</div>
-        <button class="map-close" type="button" data-action="collapse-map" aria-label="Cerrar el mapa">
+        ${captionHtml}
+        <button class="map-close" type="button" data-action="${line ? 'map-back' : 'collapse-map'}" aria-label="Cerrar el mapa">
           ${icon('close')}
         </button>
+        ${line ? `<button class="map-fit" type="button" data-action="map-fit-route" aria-label="Ver el recorrido completo" title="Ver el recorrido completo">${icon('fit')}</button>` : ''}
       `
           : `<button class="map-expand" type="button" data-action="expand-map">${icon(
               'map',
@@ -1478,6 +1847,37 @@ function renderMapShell(caption: string): string {
       }
     </div>
   `
+}
+
+/** «CEMENTERIO - PUENTE LADRLLO» → «Cementerio - Puente Ladrllo», para la lista de líneas. */
+function titleCase(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/(^|[\s(\-/.])(\p{L})/gu, (_match, before: string, letter: string) => `${before}${letter.toUpperCase()}`)
+    .replace(/\b(Por|De|Del|Y)\b/g, (word) => word.toLowerCase())
+    .replace(/^./, (first) => first.toUpperCase())
+}
+
+/** Opciones de un desplegable de líneas: número en su color y el nombre legible. */
+export function lineOptions(lines: TransitLine[]): PickerOption[] {
+  return lines.map((line) => ({
+    value: line.lineId,
+    label: titleCase(line.title || line.name),
+    chip: { lineId: line.lineId, color: line.color },
+  }))
+}
+
+/** Opciones de un desplegable de sentidos: los completos primero, los parciales aparte. */
+export function directionOptions(directions: LineDirection[]): PickerOption[] {
+  const hasMain = directions.some((direction) => !direction.partial)
+  const hasPartial = directions.some((direction) => direction.partial)
+  return [...directions]
+    .sort((left, right) => Number(left.partial) - Number(right.partial))
+    .map((direction) => ({
+      value: direction.key,
+      label: directionLabel(direction).replace(' · recorrido parcial', ''),
+      group: hasMain && hasPartial ? (direction.partial ? 'Recorridos parciales' : 'Recorrido completo') : undefined,
+    }))
 }
 
 export function directionLabel(direction: LineDirection): string {
@@ -1489,32 +1889,51 @@ export function directionLabel(direction: LineDirection): string {
   return `${direction.origin} → ${direction.destination}${suffix}`
 }
 
-function renderStopResult(stop: NetworkStop, order?: number): string {
+/**
+ * Una parada en los resultados del buscador, con el MISMO aspecto que las
+ * paradas guardadas de Inicio (número, nombre, líneas) y una flecha donde allí
+ * van los botones: aquí toda la tarjeta es un solo botón que abre su ficha.
+ */
+function renderStopResult(stop: NetworkStop, order?: number, meta?: string): string {
   const lines = state.network?.getLinesForStop(stop.stopId) ?? []
+  const subtitle = meta ?? (order ? `Parada ${stop.stopId}` : '')
 
   return `
     <button
-      class="result-item"
+      class="card stop-card result-card"
       type="button"
       data-action="select-stop"
       data-stop="${esc(stop.stopId)}"
       aria-selected="${state.search.selectedStopId === stop.stopId}"
     >
-      <span class="stop-code">${esc(order ? String(order) : stop.stopId)}</span>
-      <span class="result-copy">
-        <span class="result-name">${esc(stop.stopName)}</span>
-        <span class="chip-row">
-          ${order ? `<span class="result-meta">Parada ${esc(stop.stopId)}</span>` : ''}
-          ${lines
-            .slice(0, 7)
-            .map((line) => lineChip(line.lineId, line.color, 'sm'))
-            .join('')}
-          ${lines.length > 7 ? `<span class="result-meta">+${lines.length - 7}</span>` : ''}
+      <span class="stop-cols is-result">
+        <span class="stop-col stop-col-num"><span class="stop-code">${esc(order ? String(order) : stop.stopId)}</span></span>
+        <span class="stop-col stop-col-name">
+          <span class="stop-name">${esc(stop.stopName)}</span>
+          ${subtitle ? `<span class="stop-name-official">${esc(subtitle)}</span>` : ''}
         </span>
+        <span class="stop-col stop-col-lines stop-lines">${stopLineChips(lines)}</span>
+        <span class="stop-col stop-col-go">${icon('chevron')}</span>
       </span>
-      ${icon('chevron')}
     </button>
   `
+}
+
+/** Los distintivos de la columna de líneas, con el «+N» si no caben (ver STOP_LINES_SLOTS). */
+function stopLineChips(lines: TransitLine[]): string {
+  if (lines.length === 0) {
+    return '<span class="stop-lines-empty">Sin líneas registradas</span>'
+  }
+  const fits = lines.length <= STOP_LINES_SLOTS
+  const visible = fits ? lines : lines.slice(0, STOP_LINES_SLOTS - 1)
+  const hidden = fits ? [] : lines.slice(STOP_LINES_SLOTS - 1)
+  return `${visible.map((line) => lineChip(line.lineId, line.color, 'sm')).join('')}${
+    hidden.length > 0
+      ? `<span class="line-chip is-sm is-more" title="${esc(
+          `${hidden.length} línea(s) más: ${hidden.map((line) => line.lineId).join(', ')}`,
+        )}">+${hidden.length}</span>`
+      : ''
+  }`
 }
 
 /**
@@ -1587,12 +2006,15 @@ function renderStopCard(stopId: string, nearest?: NearbyStop, reorderable = fals
   const label = favouriteLabel(stopId, stopName(stopId))
   const lines = state.network?.getLinesForStop(stopId) ?? []
   const syncing = state.stopSync[stopId] !== undefined
+  // Las paradas guardadas con alguna línea afectada por un corte de tráfico
+  // se resaltan en amarillo para verlo de un vistazo.
+  const cut = saved ? cutLinesAt(lines) : new Set<string>()
   // El nombre oficial solo aporta algo si la parada se ha renombrado.
   const official = label === stopName(stopId) ? '' : stopName(stopId)
   const stop = esc(stopId)
 
   return `
-    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}" data-key="stop-${stop}"${reorderable ? ` data-reorder="${stop}"` : ''}>
+    <section class="card stop-card${expanded ? ' is-expanded' : ''}${nearest ? ' is-nearest' : ''}${cut.size > 0 ? ' is-cut' : ''}" data-key="stop-${stop}"${reorderable ? ` data-reorder="${stop}"` : ''}>
       <div class="stop-cols">
         <button class="stop-col stop-col-num${reorderable ? ' is-grip' : ''}" type="button" data-action="expand-stop" data-stop="${stop}" tabindex="-1" aria-hidden="true"${reorderable ? ' title="Arrastra para reordenar"' : ''}><span class="stop-code">${stop}</span></button>
         <button
@@ -1605,6 +2027,7 @@ function renderStopCard(stopId: string, nearest?: NearbyStop, reorderable = fals
           <span class="stop-name">${esc(label)}</span>
           ${official ? `<span class="stop-name-official">${esc(official)}</span>` : ''}
           <span class="sr-only">, parada ${stop}</span>
+          ${cut.size > 0 ? `<span class="stop-cut-note" title="${esc(cutNote(cut))}">${icon('warn')}<span>Corte en ${cut.size === 1 ? 'la línea' : 'las líneas'} ${esc(Array.from(cut).join(', '))}</span></span>` : ''}
         </button>
         ${renderStopLines(stopId, lines)}
         <div class="stop-col stop-col-opts${saved ? '' : ' is-three'}">
@@ -1676,6 +2099,20 @@ const STOP_LINES_SLOTS = 6
  * recorrido del tabulador (`tabindex="-1"`) para no pasar dos veces por el mismo
  * destino.
  */
+/** Líneas de la parada que pasan por algún corte de tráfico en vigor o próximo. */
+function cutLinesAt(lines: TransitLine[]): Set<string> {
+  if (lines.length === 0) {
+    return new Set()
+  }
+  const affected = new Set(homeTrafficSummary().lines.map((line) => line.lineId))
+  return new Set(lines.map((line) => line.lineId).filter((lineId) => affected.has(lineId)))
+}
+
+function cutNote(cut: Set<string>): string {
+  const ids = Array.from(cut).join(', ')
+  return cut.size === 1 ? `La línea ${ids} está afectada por un corte de tráfico` : `Las líneas ${ids} están afectadas por un corte de tráfico`
+}
+
 function renderStopLines(stopId: string, lines: TransitLine[]): string {
   const open = `<button class="stop-col stop-col-lines stop-lines" type="button" data-action="expand-stop" data-stop="${esc(
     stopId,
@@ -1734,12 +2171,21 @@ function arrivalsBusy(stopId: string, feed: StopFeed | undefined): boolean {
 function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
   const busy = arrivalsBusy(stopId, feed)
 
+  // Sin dato y sin red: no hay consulta que esperar, asi que se ofrece ya el
+  // horario precargado.
+  if (!feed && !navigator.onLine) {
+    return `
+      <p class="text-tiny arrivals-none">Todavía no hay información en tiempo real de esta parada.</p>
+      ${renderScheduleFallback(stopId)}
+    `
+  }
+
   if (!feed) {
     return `
       <div class="arrivals-loading" role="status" aria-live="polite">
         <span class="arrivals-loading-bar"></span>
-        <div class="skeleton skeleton-row"></div>
-        <div class="skeleton skeleton-row"></div>
+        ${skeletonRow()}
+        ${skeletonRow()}
         <p class="text-tiny">${esc(
           state.stopSync[stopId] === 'queued'
             ? 'Esperando turno en la cola de consultas…'
@@ -1797,6 +2243,11 @@ function renderArrivals(stopId: string, feed: StopFeed | undefined): string {
             }
            </button>`
         : ''
+    }
+    ${
+      // Lo de arriba es el ultimo dato bueno, no el actual: tambien aqui se
+      // ofrece el horario precargado hasta que vuelva el tiempo real.
+      feed.status === 'throttled' ? renderScheduleFallback(stopId) : ''
     }
   `
 }
@@ -1867,8 +2318,8 @@ function renderEstimatedRow(arrival: Arrival, stopId: string): string {
     <article class="arrival is-estimated">
       ${lineChip(arrival.lineId, lineColor(arrival.lineId))}
       <div class="arrival-copy">
-        <p class="arrival-dest">${esc(lineOf(arrival.lineId)?.title ?? `Línea ${arrival.lineId}`)}</p>
-        <p class="arrival-meta">${esc(`${describeArrival(stopId, arrival.lineId)} · horario ${arrival.estimatedClock}`)}</p>
+        <p class="arrival-dest">${esc(arrivalDirection(stopId, arrival.lineId))}</p>
+        <p class="arrival-meta">${esc(`Según horario · ${arrival.estimatedClock}`)}</p>
       </div>
       <div class="arrival-eta"><span class="eta-value">≈${arrival.minutesUntil}</span><span class="eta-unit"> min</span></div>
     </article>
@@ -1878,7 +2329,7 @@ function renderEstimatedRow(arrival: Arrival, stopId: string): string {
 function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): string {
   const meta = showStop
     ? `${stopName(stopId)} · ${arrival.estimatedClock}`
-    : `${describeArrival(stopId, arrival.lineId)} · ${arrival.estimatedClock}`
+    : `Llega a las ${arrival.estimatedClock}`
   const extra = renderArrivalExtra(arrival)
 
   // Los chips van en su propia fila, bajo el texto Y bajo la cifra: en la
@@ -1888,7 +2339,7 @@ function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): 
       ${lineChip(arrival.lineId, lineColor(arrival.lineId))}
       <div class="arrival-copy">
         <p class="arrival-dest">${esc(
-          showStop ? describeArrival(stopId, arrival.lineId) : lineOf(arrival.lineId)?.title ?? `Línea ${arrival.lineId}`,
+          showStop ? describeArrival(stopId, arrival.lineId) : arrivalDirection(stopId, arrival.lineId),
         )}</p>
         <p class="arrival-meta">${esc(meta)}</p>
       </div>
@@ -1899,8 +2350,7 @@ function renderArrivalRow(arrival: Arrival, stopId: string, showStop: boolean): 
 }
 
 /**
- * Chips de "Funciones avanzadas": retraso, hora programada,
- * distancia y velocidad del autobus. Sin el ajuste, o sin ningun dato extra
+ * Chips de "Funciones avanzadas": retraso, distancia y velocidad del autobus. Sin el ajuste, o sin ningun dato extra
  * (llegadas del servicio nativo o del horario), no pinta nada.
  */
 function renderArrivalExtra(arrival: Arrival): string {
@@ -1908,8 +2358,9 @@ function renderArrivalExtra(arrival: Arrival): string {
     return ''
   }
 
-  const detail = describeArrivalDetail(arrival)
-  if (!detail) {
+  // Sin la hora programada («Prog. hh:mm»): Iván la quitó de las paradas.
+  const detail = describeArrivalDetail(arrival)?.filter((chip) => chip.kind !== 'aimed')
+  if (!detail || detail.length === 0) {
     return ''
   }
 
@@ -1949,9 +2400,16 @@ function renderSeguimiento(): string {
   // segundos. El aviso NO se pausa —es una notificación que alguien espera— pero
   // sí deja de rastrear el recorrido mientras dura la franja.
   const measuring = state.monitors.filter((monitor) => isWithinWindow(monitor))
+  const header = renderTabHeader(
+    'route',
+    'Seguimiento del autobús',
+    'Minutos que faltan, por dónde viene el autobús y un aviso cuando esté llegando a tu parada.',
+    'Crea el widget «Accesos directos» en tu pantalla de inicio y sigue tus líneas favoritas con un toque.',
+  )
 
   if (state.trackings.length === 0) {
     return `
+      ${header}
       <section class="card"><div class="card-body">
         ${emptyState(
           'bell',
@@ -1964,6 +2422,7 @@ function renderSeguimiento(): string {
   }
 
   return `
+    ${header}
     ${
       measuring.length > 0
         ? notice(
@@ -1975,69 +2434,7 @@ function renderSeguimiento(): string {
         : ''
     }
 
-    ${renderJobGroup(
-      'Avisos de próximo bus',
-      'Uno a la vez',
-      'bell',
-      state.trackings.map((job) => renderTrackingCard(job)).join(''),
-      '',
-    )}
-  `
-}
-
-/** Agrupa las funciones por modalidad, con el margen que queda en el titulo. */
-function renderJobGroup(
-  title: string,
-  subtitle: string,
-  iconName: string,
-  body: string,
-  emptyMessage: string,
-): string {
-  return `
-    <section class="job-group">
-      <header class="job-group-head">
-        ${icon(iconName)}
-        <div class="job-group-copy">
-          <h3>${esc(title)}</h3>
-        </div>
-        <span class="job-group-count">${esc(subtitle)}</span>
-      </header>
-      ${emptyMessage ? `<p class="job-group-empty">${esc(emptyMessage)}</p>` : body}
-    </section>
-  `
-}
-
-/**
- * Los tiempos de una parada y de la siguiente pueden llevar medio minuto de
- * diferencia porque no se piden todos a la vez. La leyenda explica el codigo de
- * color para que esa diferencia no se lea como un error.
- *
- * Y explica tambien la raya, que es la duda que de verdad trae a la gente aqui:
- * un recorrido lleno de rayas parece la app rota, y casi siempre es la
- * respuesta correcta —de noche, o en una linea de poca frecuencia, por casi
- * ninguna parada viene nada—.
- */
-function renderSyncLegend(): string {
-  const items: Array<[string, string]> = [
-    ['loading', 'Consultando'],
-    ['queued', 'En cola'],
-    ['fresh', 'Al día'],
-    ['aged', 'Dato antiguo'],
-    ['error', 'Sin datos'],
-  ]
-
-  return `
-    <div class="sync-legend">
-      ${items
-        .map(([tone, label]) => `<span class="sync-legend-item"><span class="sync-dot is-${tone}"></span>${esc(
-          label,
-        )}</span>`)
-        .join('')}
-    </div>
-    <p class="text-tiny">
-      <strong>—</strong> es una respuesta: esa parada está consultada y ahora mismo no consta
-      ningún autobús de esta línea por ahí. <strong>·</strong> es que todavía no se ha mirado.
-    </p>
+    <section class="job-group">${state.trackings.map((job) => renderTrackingCard(job)).join('')}</section>
   `
 }
 
@@ -2374,17 +2771,17 @@ const TOUR: TourStep[] = [
   {
     iconName: 'home',
     title: 'Inicio',
-    body: 'El reloj, tus seguimientos en marcha y tus paradas guardadas. Toca una parada para ver sus llegadas. Sus botones: la campana abre «Avisarme del próximo bus», las flechas actualizan, el lápiz cambia el nombre y la papelera la quita.',
+    body: 'El reloj, tus paradas guardadas y tres accesos: tus paradas, los cortes de tráfico y si hoy es laborable, sábado o festivo. Toca una parada para ver sus llegadas; la campana empieza el seguimiento. Mantén pulsada una parada para cambiarla de sitio.',
   },
   {
     iconName: 'search',
     title: 'Buscar',
-    body: 'Encuentra una parada por su nombre o su línea, por las que tienes más cerca, o tocándola en el mapa.',
+    body: 'Encuentra una parada por su nombre o eligiendo una línea, entre las que tienes cerca (con la ubicación activada) o en el mapa, con el recorrido de cada línea y un botón para centrarlo.',
   },
   {
-    iconName: 'bell',
+    iconName: 'route',
     title: 'Seguir',
-    body: 'El aviso de próximo bus: te dice los minutos que faltan, por cuántas paradas viene y te llega aunque cierres la app.',
+    body: 'El seguimiento del autobús: los minutos que faltan y por cuántas paradas viene. La notificación dice la línea, la dirección y la hora de la última actualización, y sigue aunque cierres la app. También puedes empezarlo desde el widget de accesos directos.',
   },
   {
     iconName: 'warn',
@@ -2392,19 +2789,19 @@ const TOUR: TourStep[] = [
     body: 'Los cortes de tráfico del Ayuntamiento, en curso y de los próximos días, con las líneas de autobús a las que afectan.',
   },
   {
-    iconName: 'info',
-    title: 'Info',
-    body: 'Los horarios publicados por el operador de cada línea, por sentido y por día, con la primera salida, la última y los descansos señalados.',
+    iconName: 'timetable',
+    title: 'Horarios',
+    body: 'Los horarios oficiales de cada línea, por sentido y tipo de día, con su frecuencia, las tres salidas más próximas encendidas y la primera y la última señaladas.',
   },
   {
     iconName: 'settings',
     title: 'Ajustes y ayuda',
-    body: 'El engranaje de arriba abre Ajustes: avisos, apariencia, ubicación, actualizaciones y este tour. El botón de información del banner enseña, en cada pestaña, una animación de cómo se usa.',
+    body: 'Arriba, el botón de actualizar dice hace cuánto llegaron los datos. El engranaje abre Ajustes: permisos, avisos de seguimiento, apariencia, frecuencias, datos, actualizaciones y ayuda. El botón de información enseña, en cada pestaña, una animación de cómo se usa.',
   },
   {
     iconName: 'bell',
     title: 'Permisos que hay que conceder',
-    body: 'Notificaciones, para que el aviso pueda mostrarse; y sin optimización de batería, para que siga actualizándose con la pantalla apagada.',
+    body: 'Notificaciones, para que el seguimiento pueda mostrarse; y sin optimización de batería, para que siga actualizándose con la pantalla apagada. La ubicación es opcional: solo sirve para la parada más cercana.',
   },
 ]
 
@@ -2532,21 +2929,20 @@ function renderHelpDialog(): string {
  */
 function renderInfo(): string {
   const header = renderTabHeader(
-    'clock',
+    'timetable',
     'Horarios de las líneas',
-    'Salidas publicadas por el operador de cada línea, por sentido y por tipo de día.',
+    'Salidas programadas de cada línea, por sentido y por tipo de día.',
   )
 
   // Sin "Cómo llegar" no hay apartados que elegir: Info son los horarios.
   if (!ROUTE_PLANNER_ENABLED) {
-    return `${header}${renderLegalNotice()}${renderLineInfo()}`
+    return `${header}${renderLineInfo()}${renderScheduleFoot()}`
   }
 
   const section = state.info.section
 
   return `
     ${header}
-    ${renderLegalNotice()}
     <div class="segmented" role="tablist" aria-label="Apartados de información">
       ${renderInfoSegment('llegar', 'Cómo llegar', 'route')}
       ${renderInfoSegment('lineas', 'Información de líneas', 'clock')}
@@ -2563,13 +2959,13 @@ function renderInfo(): string {
  * de Inicio ni un buscador arriba: sin él, la pantalla empezaba directamente
  * por una lista y no quedaba claro de qué era.
  */
-function renderTabHeader(iconName: string, title: string, subtitle: string): string {
+function renderTabHeader(iconName: string, title: string, subtitle: string, tip = ''): string {
   return `
     <header class="tab-header">
       <span class="tab-header-icon">${icon(iconName)}</span>
       <div class="tab-header-copy">
         <h2 class="tab-header-title">${esc(title)}</h2>
-        <p class="tab-header-sub">${esc(subtitle)}</p>
+        <p class="tab-header-sub">${esc(tip ? `${subtitle} ${tip}` : subtitle)}</p>
       </div>
     </header>
   `
@@ -2584,9 +2980,9 @@ function renderTrafico(): string {
     ${renderTabHeader(
       'warn',
       'Cortes de tráfico',
-      'Calles cortadas hoy y en los próximos días, y las líneas a las que afectan.',
+      'Calles cortadas hoy y en los próximos días que afectan a alguna línea de autobús.',
     )}
-    ${renderTrafficCutsSection()}
+    ${renderTrafficCutsSection(DESIGN.traffic)}
   `
 }
 
@@ -2716,45 +3112,35 @@ function renderLineInfo(): string {
     : null
 
   return `
-    <section class="card">
-      <div class="card-body">
-        <label class="field">
-          <span>Línea</span>
-          <select class="select" data-action="info-line">
-            <option value="" ${line ? '' : 'selected'}>Seleccionar línea</option>
-            ${network.lines
-              .map(
-                (item) =>
-                  `<option value="${esc(item.lineId)}" ${
-                    item.lineId === state.info.lineId ? 'selected' : ''
-                  }>${esc(item.shortName)} · ${esc(item.title)}</option>`,
-              )
-              .join('')}
-          </select>
-        </label>
+    <section class="card search-panel" aria-label="Elegir línea y sentido">
+      <div class="search-panel-pickers">
+        ${renderPicker({
+          id: 'info-line',
+          action: 'info-line',
+          label: 'Línea',
+          title: 'Elige la línea',
+          iconName: 'route',
+          value: state.info.lineId,
+          placeholder: 'Elige una línea',
+          options: lineOptions(network.lines),
+        })}
 
         ${
           line
-            ? `<label class="field">
-                 <span>Sentido</span>
-                 <select class="select" data-action="info-direction">
-                   <option value="" ${direction ? '' : 'selected'}>Seleccionar sentido</option>
-                   ${line.directions
-                     .map(
-                       (item) =>
-                         `<option value="${esc(item.key)}" ${
-                           item.key === state.info.directionKey ? 'selected' : ''
-                         }>${esc(directionLabel(item))}</option>`,
-                     )
-                     .join('')}
-                 </select>
-               </label>`
+            ? renderPicker({
+                id: 'info-direction',
+                action: 'info-direction',
+                label: 'Sentido',
+                title: 'Elige el sentido',
+                iconName: 'chevron',
+                value: state.info.directionKey,
+                placeholder: 'Elige un sentido',
+                options: directionOptions(line.directions),
+              })
             : ''
         }
       </div>
     </section>
-
-    ${renderScheduleOrigin()}
 
     ${
       !state.schedule
@@ -2782,9 +3168,9 @@ function renderScheduleLoading(): string {
     <section class="card schedule-loading" role="status" aria-live="polite">
       <div class="card-body">
         <p class="text-muted">Cargando el horario del operador…</p>
-        <div class="skeleton skeleton-row"></div>
-        <div class="skeleton skeleton-row"></div>
-        <div class="skeleton skeleton-row"></div>
+        ${skeletonRow()}
+        ${skeletonRow()}
+        ${skeletonRow()}
       </div>
     </section>
   `
@@ -2842,26 +3228,23 @@ function renderDirectionSchedule(line: TransitLine, direction: LineDirection): s
   }
 
   const today = currentDayType()
+  // Hoy primero: es el bloque que se viene a mirar.
+  const ordered = Array.from(groups.values()).sort(
+    (left, right) => Number(right.dayTypes.includes(today)) - Number(left.dayTypes.includes(today)),
+  )
 
   return `
-    <section class="card">
-      <div class="card-head">
+    <section class="card sched-card">
+      <div class="sched-card-head">
         ${lineChip(line.lineId, line.color, 'lg')}
         <div class="card-head-copy">
           <h2 class="card-title">${esc(direction.label)}</h2>
           <p class="card-sub is-wrap">Salidas desde ${esc(direction.origin)} · ${direction.stopCount} paradas</p>
         </div>
       </div>
-      <div class="card-body">
-        ${Array.from(groups.values())
-          .map((group) => renderScheduleGroup(group, group.dayTypes.includes(today)))
-          .join('')}
+      <div class="sched-card-body">
+        ${ordered.map((group) => renderScheduleGroup(group, group.dayTypes.includes(today))).join('')}
         ${renderScheduleLegend()}
-        <p class="text-tiny">
-          Son las salidas de cabecera del horario del operador, no tiempos en vivo: por una parada
-          intermedia el autobús pasa más tarde, y el retraso real no está aquí. Para eso están los
-          tiempos de Inicio y Buscar.
-        </p>
       </div>
     </section>
   `
@@ -2879,25 +3262,103 @@ function renderScheduleGroup(
   isToday: boolean,
 ): string {
   const marks = markSchedule(group.times)
+  const frequency = scheduleFrequency(group.times)
+  const next = isToday ? nextDepartureIndexes(group.times, new Date(), 3) : new Set<number>()
 
   return `
     <div class="schedule-group${isToday ? ' is-today' : ''}">
       <div class="schedule-head">
         <strong>${esc(joinDayLabels(group.labels))}</strong>
-        <span class="pill">${group.times.length} ${group.times.length === 1 ? 'salida' : 'salidas'}</span>
         ${isToday ? '<span class="pill is-ok">Hoy</span>' : ''}
+        <span class="schedule-meta">
+          <span class="schedule-meta-item">${icon('bus')}${group.times.length} ${group.times.length === 1 ? 'salida' : 'salidas'}</span>
+          ${frequency ? `<span class="schedule-meta-item">${icon('clock')}${esc(frequency)}</span>` : ''}
+        </span>
       </div>
       <div class="schedule-times">
         ${group.times
           .map((clock, index) => {
             const mark = marks[index]
-            return `<span class="schedule-time${mark.className}"${
-              mark.title ? ` title="${esc(mark.title)}" aria-label="${esc(`${clock}. ${mark.title}`)}"` : ''
+            const isNext = next.has(index)
+            const title = [isNext ? 'Próxima salida' : '', mark.title].filter(Boolean).join('. ')
+            return `<span class="schedule-time${mark.className}${isNext ? ' is-next' : ''}"${
+              title ? ` title="${esc(title)}" aria-label="${esc(`${clock}. ${title}`)}"` : ''
             }>${esc(clock)}</span>`
           })
           .join('')}
       </div>
     </div>
+  `
+}
+
+/**
+ * Frecuencia de paso en servicio (sin contar los descansos): «Cada 12 min» o
+ * «Cada 10–15 min» cuando varía a lo largo del día.
+ */
+function scheduleFrequency(times: string[]): string {
+  const gaps: number[] = []
+  for (let index = 1; index < times.length; index += 1) {
+    const gap = parseClockToMinutes(times[index]) - parseClockToMinutes(times[index - 1])
+    if (gap > 0 && gap < BREAK_GAP_MINUTES) {
+      gaps.push(gap)
+    }
+  }
+  if (gaps.length === 0) {
+    return ''
+  }
+  gaps.sort((left, right) => left - right)
+  const at = (share: number) => gaps[Math.min(gaps.length - 1, Math.floor(share * gaps.length))]
+  const low = Math.round(at(0.2))
+  const high = Math.round(at(0.8))
+  return low === high ? `Cada ${low} min` : `Cada ${low}–${high} min`
+}
+
+/** Las `count` salidas siguientes a la hora actual (posiciones en la lista). */
+function nextDepartureIndexes(times: string[], now: Date, count: number): Set<number> {
+  const nowMinutes = now.getHours() * 60 + now.getMinutes()
+  const result = new Set<number>()
+  for (let index = 0; index < times.length && result.size < count; index += 1) {
+    if (parseClockToMinutes(times[index]) >= nowMinutes) {
+      result.add(index)
+    }
+  }
+  return result
+}
+
+/** Aviso del pie de Horarios: de dónde salen. */
+let scheduleDisclaimerOpen = false
+
+export function toggleScheduleDisclaimer(): void {
+  scheduleDisclaimerOpen = !scheduleDisclaimerOpen
+}
+
+/**
+ * Pie de Horarios, como el de Tráfico: de cuándo es el horario y, en el icono
+ * de información, de dónde sale.
+ */
+function renderScheduleFoot(): string {
+  const origin = state.scheduleOrigin
+  const now = new Date()
+  const warning = origin ? scheduleOriginWarning(origin, now) : state.schedule?.stale ? 'Horario sin fechas de validez: las horas son orientativas.' : null
+  const text = origin ? describeScheduleOrigin(origin, now) : state.schedule ? 'Horario programado incluido en la app' : 'Cargando el horario…'
+  const open = scheduleDisclaimerOpen
+
+  return `
+    <footer class="traffic-foot${warning ? ' is-warn' : ''}">
+      <div class="traffic-foot-row" role="status">
+        ${icon(warning ? 'warn' : 'clock')}
+        <span class="traffic-foot-text">${esc(text)}</span>
+        <button class="traffic-foot-info" type="button" data-action="toggle-schedule-disclaimer"
+          aria-expanded="${open}" aria-label="${open ? 'Ocultar' : 'Ver'} de dónde salen los horarios">${icon('info')}</button>
+      </div>
+      <div class="traffic-foot-more${open ? ' is-open' : ''}"${open ? '' : ' inert'}>
+        <div class="traffic-foot-more-inner">
+          ${warning ? `<p>${esc(warning)}</p>` : ''}
+          <p>Los horarios se obtienen del Punto de Acceso Nacional del Ministerio de Transportes y Movilidad Sostenible (GTFS del operador).</p>
+          <p>Son las salidas de cabecera programadas, no tiempos en vivo: por una parada intermedia el autobús pasa más tarde.</p>
+        </div>
+      </div>
+    </footer>
   `
 }
 
@@ -2967,6 +3428,7 @@ function renderScheduleLegend(): string {
     ['is-last', 'Última'],
     ['is-break-out', 'Antes del descanso'],
     ['is-break-in', 'Tras el descanso'],
+    ['is-next', 'Próximas'],
   ]
 
   return `
@@ -3273,19 +3735,28 @@ interface SettingsPanelDefinition {
 }
 
 function settingsPanels(): SettingsPanelDefinition[] {
-  const panels: SettingsPanelDefinition[] = [
+  return [
+    {
+      id: 'permisos',
+      iconName: 'shield',
+      title: 'Permisos',
+      summary: () => {
+        const required = state.permissions.notifications === 'granted' && state.permissions.battery === 'granted'
+        return required ? 'Obligatorios concedidos' : 'Faltan permisos obligatorios'
+      },
+      body: renderPermissionSettings,
+    },
     {
       id: 'avisos',
       iconName: 'bell',
-      title: 'Avisos y notificaciones',
+      title: 'Avisos de seguimiento',
       summary: () => {
-        const granted = state.permissions.notifications === 'granted' && state.permissions.battery === 'granted'
         const target = trackingBusTarget()
-        return `${granted ? 'Permisos concedidos' : 'Faltan permisos'} · ${
-          target === 1 ? 'solo el próximo bus' : `${target} autobuses por aviso`
+        return `${target === 1 ? 'Solo el próximo bus' : `${target} autobuses por aviso`} · ${
+          state.settings.vibrateOnApproach ? `vibra a ${state.settings.warnMinutes} min` : 'sin vibración'
         }`
       },
-      body: renderNotificationSettings,
+      body: renderTrackingSettings,
     },
     {
       id: 'apariencia',
@@ -3295,84 +3766,270 @@ function settingsPanels(): SettingsPanelDefinition[] {
       body: renderAppearanceSettings,
     },
     {
-      id: 'ubicacion',
-      iconName: 'pin',
-      title: 'Ubicación y permisos',
-      summary: () =>
-        state.geo.blocked === 'permission'
-          ? 'SALBUS no tiene permiso de ubicación'
-          : state.geo.blocked === 'service'
-            ? 'La ubicación del teléfono está apagada'
-            : 'Para las paradas cercanas',
-      body: renderLocationSettings,
+      id: 'frecuencias',
+      iconName: 'refresh',
+      title: 'Frecuencias de actualización',
+      summary: () => {
+        const changed = REFRESH_DEFINITIONS.filter((definition) => !isRecommended(definition.id)).length
+        return changed === 0
+          ? 'Valores recomendados'
+          : `${changed} ${changed === 1 ? 'cambiada' : 'cambiadas'} · no recomendado`
+      },
+      body: renderRefreshSettings,
+    },
+    {
+      id: 'datos',
+      iconName: 'download',
+      title: 'Datos',
+      summary: () => 'Cortes de tráfico, horarios y festivos',
+      body: renderDataSettings,
+    },
+    {
+      id: 'legal',
+      iconName: 'info',
+      title: 'Aviso legal y privacidad',
+      summary: () => 'App no oficial · privacidad · licencias',
+      body: () => `${renderLegalNotice()}${renderLegalSettings()}`,
     },
     {
       id: 'actualizaciones',
-      iconName: 'download',
-      title: 'Actualizaciones',
+      iconName: 'phone',
+      title: 'Actualizaciones de la app',
       summary: () =>
         state.update.release
           ? `Disponible v${state.update.release.versionName}`
-          : `v${state.installed.versionName} · compilación ${state.installed.versionCode}`,
+          : `v${state.installed.versionName} · al día`,
       body: renderUpdateCard,
     },
-  ]
-
-  // Siempre presente: aloja "Funciones avanzadas" aunque "Cómo llegar" este
-  // deshabilitado en esta compilacion.
-  panels.push({
-    id: 'experimental',
-    iconName: 'map',
-    title: 'Experimental',
-    summary: () => {
-      const advanced = state.settings.advancedFeatures
-      const maps = ROUTE_PLANNER_ENABLED && state.settings.experimentalMaps
-      if (advanced && maps) {
-        return 'Funciones avanzadas y Cómo llegar'
-      }
-      if (advanced) {
-        return 'Funciones avanzadas encendidas'
-      }
-      return maps ? 'Cómo llegar encendido' : 'En pruebas'
-    },
-    body: renderExperimentalCard,
-  })
-
-  panels.push(
     {
       id: 'ayuda',
       iconName: 'help',
       title: 'Ayuda',
-      summary: () => 'El tour de la aplicación',
+      summary: () => 'Tour de la app y contacto',
       body: renderHelpSettings,
     },
-    {
-      id: 'datos',
-      iconName: 'chart',
-      title: 'Acerca de y datos',
-      summary: () => 'Origen de los datos, frecuencias y consultas',
-      body: renderSettingsFacts,
-    },
-    {
-      id: 'legal',
-      iconName: 'shield',
-      title: 'Aviso legal y privacidad',
-      summary: () => 'App no oficial · privacidad · licencias',
-      body: renderLegalSettings,
-    },
-    {
-      id: 'registro',
-      iconName: 'list',
-      title: 'Registro',
-      summary: () =>
-        state.logs.length === 0
-          ? 'Sin eventos'
-          : `${state.logs.length} ${state.logs.length === 1 ? 'evento' : 'eventos'}`,
-      body: renderLogSettings,
-    },
-  )
+  ]
+}
 
-  return panels
+/* ---- Ajustes › Permisos ---- */
+
+function renderPermissionSettings(): string {
+  const geo = state.geo
+  const location = geo.blocked === 'permission'
+    ? 'denied'
+    : geo.homeEnabled || geo.location
+      ? 'granted'
+      : 'unknown'
+
+  return `
+    <div class="set-group">
+      ${renderPermissionRow(
+        'Notificaciones',
+        'El aviso con los minutos que faltan para tu autobús.',
+        state.permissions.notifications,
+        'request-notifications',
+        'Obligatorio',
+      )}
+      ${renderPermissionRow(
+        'Sin optimización de batería',
+        'Que Android no pare los avisos con la pantalla apagada.',
+        state.permissions.battery,
+        'request-battery',
+        'Obligatorio',
+      )}
+      ${renderPermissionRow(
+        'Ubicación',
+        geo.blocked === 'service'
+          ? 'La ubicación del teléfono está apagada.'
+          : 'Para la parada más cercana y las paradas de Cerca.',
+        location,
+        geo.blocked === 'service' ? 'open-system-location' : 'open-app-settings',
+        'Opcional',
+      )}
+    </div>
+  `
+}
+
+/* ---- Ajustes › Avisos de seguimiento ---- */
+
+function renderTrackingSettings(): string {
+  return `
+    <div class="set-pickers">
+      ${renderPicker({
+        id: 'bus-target',
+        action: 'pick-bus-target',
+        label: 'Autobuses por aviso',
+        iconName: 'bus',
+        value: String(trackingBusTarget()),
+        placeholder: 'Elige',
+        options: Array.from({ length: TRACKING_BUS_TARGET_MAX }, (_, index) => index + 1).map((value) => ({
+          value: String(value),
+          label: value === 1 ? 'Solo el próximo' : `${value} autobuses seguidos`,
+        })),
+      })}
+      ${renderPicker({
+        id: 'warn-minutes',
+        action: 'pick-warn-minutes',
+        label: 'Avisar al faltar',
+        iconName: 'clock',
+        value: String(state.settings.warnMinutes),
+        placeholder: 'Elige',
+        options: TRACKING_WARN_OPTIONS.map((value) => ({ value: String(value), label: `${value} minutos` })),
+        disabled: !state.settings.vibrateOnApproach,
+      })}
+    </div>
+    ${renderSettingRow(
+      'vibrate',
+      'Vibración',
+      `Tres toques cortos cuando faltan ${state.settings.warnMinutes} minutos, una vez por autobús.`,
+      state.settings.vibrateOnApproach,
+      'toggle-vibration',
+    )}
+  `
+}
+
+/* ---- Ajustes › Datos ---- */
+
+function renderDataSettings(): string {
+  const traffic = trafficCutsInfo()
+  const origin = state.scheduleOrigin
+  const check = state.scheduleCheck
+  const scheduleAt = origin?.kind === 'downloaded' ? origin.downloadedAt : origin?.lastModified ?? null
+
+  return `
+    <div class="data-list">
+      ${renderDataRow(
+        'warn',
+        'Cortes de tráfico',
+        'Ayuntamiento de Salamanca (datos abiertos)',
+        traffic.fetchedAt,
+        'force-traffic',
+        traffic.loading,
+      )}
+      ${renderDataRow(
+        'timetable',
+        'Horarios programados (GTFS)',
+        'Punto de Acceso Nacional, Ministerio de Transportes',
+        scheduleAt,
+        'check-schedule-feed',
+        check.checking || state.scheduleLoading,
+      )}
+      ${renderDataRow(
+        'calendar',
+        'Festivos',
+        HOLIDAY_SOURCES,
+        holidaysUpdatedAt(),
+        'refresh-holidays',
+        holidaysRefreshing(),
+      )}
+    </div>
+    ${check.message ? notice(check.message.tone, check.message.text) : ''}
+  `
+}
+
+function renderDataRow(iconName: string, title: string, source: string, at: number | null, action: string, busy: boolean): string {
+  const when = at ? formatDataDate(at) : 'sin datos'
+  return `
+    <div class="data-row">
+      <span class="data-row-icon">${icon(iconName)}</span>
+      <div class="data-row-copy">
+        <strong>${esc(title)}</strong>
+        <span>${esc(source)}</span>
+        <span class="data-row-when">${icon('clock')}${esc(when)}</span>
+      </div>
+      <button class="mini-btn data-row-btn${busy ? ' is-spinning' : ''}" type="button" data-action="${action}"
+        aria-label="${esc(`Actualizar ${title.toLowerCase()}`)}" ${busy ? 'disabled' : ''}>${icon('refresh')}</button>
+    </div>
+  `
+}
+
+/** «6 dic, 19:42»: fecha y hora cortas de la última actualización. */
+function formatDataDate(at: number): string {
+  const date = new Date(at)
+  const day = date.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }).replace('.', '')
+  return `${day}, ${formatClock(date)}`
+}
+
+/* ---- Ajustes › Frecuencias de actualización ---- */
+
+function renderRefreshSettings(): string {
+  const changed = REFRESH_DEFINITIONS.some((definition) => !isRecommended(definition.id))
+
+  const rows = REFRESH_DEFINITIONS.map((definition) => {
+    const current = refreshIntervalMs(definition.id)
+    const options: PickerOption[] = definition.options.map((value) => ({
+      value: String(value),
+      label: formatInterval(value),
+      hint: value === definition.recommended ? 'Recomendado' : undefined,
+    }))
+    return `
+      <div class="refresh-row${isRecommended(definition.id) ? '' : ' is-changed'}">
+        <div class="refresh-copy">
+          <strong>${esc(definition.label)}${
+            isRecommended(definition.id) ? '' : ' <span class="refresh-badge">Cambiado</span>'
+          }</strong>
+          <span>${esc(definition.description)}</span>
+          <span class="refresh-rec">Recomendado: ${esc(formatInterval(definition.recommended))}</span>
+        </div>
+        ${renderPicker({
+          id: `refresh-${definition.id}`,
+          action: 'refresh-change',
+          label: 'Cada',
+          value: String(current),
+          placeholder: formatInterval(current),
+          options,
+          iconName: 'refresh',
+          attrs: `data-refresh="${esc(definition.id)}"`,
+          title: definition.label,
+        })}
+      </div>
+    `
+  }).join('')
+
+  return `
+    ${notice(
+      'warn',
+      'Son los valores medidos para que la app vaya fluida sin saturar la web del operador. Cambiarlos no es recomendable y puede causar fallos: si se pide más deprisa, la web puede dejar a la app sin datos durante unos minutos.',
+    )}
+    <div class="refresh-list">${rows}</div>
+    ${
+      changed
+        ? `<button class="btn btn-ghost btn-block" type="button" data-action="refresh-reset">${icon('refresh')} Volver a los valores recomendados</button>`
+        : ''
+    }
+  `
+}
+
+/** Ventana de confirmación al elegir una frecuencia distinta de la recomendada. */
+function renderRefreshDialog(): string {
+  const pending = pendingRefreshChange()
+  if (!pending) {
+    return ''
+  }
+  const definition = refreshDefinition(pending.id)
+  const faster = pending.value < definition.recommended
+
+  return `
+    <div class="modal-backdrop"></div>
+    <section class="modal refresh-dialog" role="alertdialog" aria-modal="true" aria-labelledby="refresh-dialog-title" aria-describedby="refresh-dialog-text">
+      <div class="refresh-dialog-icon">${icon('warn')}</div>
+      <h2 id="refresh-dialog-title">No es recomendable</h2>
+      <p id="refresh-dialog-text">
+        Vas a cambiar <strong>${esc(definition.label)}</strong> de
+        ${esc(formatInterval(refreshIntervalMs(pending.id)))} a <strong>${esc(formatInterval(pending.value))}</strong>
+        (lo recomendado es ${esc(formatInterval(definition.recommended))}).
+        ${
+          faster
+            ? 'Pedir datos más a menudo puede causar fallos: la web del operador limita las consultas y la app podría quedarse sin tiempos ni posiciones durante unos minutos, además de gastar más batería y datos.'
+            : 'Con una frecuencia más lenta la información que ves puede estar desfasada y los avisos pueden llegar tarde.'
+        }
+      </p>
+      <div class="refresh-dialog-actions">
+        <button class="btn btn-ghost" type="button" data-action="refresh-cancel">Cancelar</button>
+        <button class="btn btn-danger" type="button" data-action="refresh-confirm">Cambiar igualmente</button>
+      </div>
+    </section>
+  `
 }
 
 const THEME_LABELS: Record<'system' | 'light' | 'dark', string> = {
@@ -3432,25 +4089,6 @@ function renderSettingsPanel(panel: SettingsPanelDefinition): string {
   `
 }
 
-function renderNotificationSettings(): string {
-  return `
-    <div class="set-group">
-      ${renderPermissionRow(
-        'Notificaciones',
-        'Permite mostrar el aviso persistente con los minutos que faltan.',
-        state.permissions.notifications,
-        'request-notifications',
-      )}
-      ${renderPermissionRow(
-        'Sin optimización de batería',
-        'Evita que Android detenga las actualizaciones con la pantalla apagada.',
-        state.permissions.battery,
-        'request-battery',
-      )}
-    </div>
-    ${renderTrackingRulesCard()}
-  `
-}
 
 function renderAppearanceSettings(): string {
   const current = state.settings.theme
@@ -3485,179 +4123,27 @@ function renderAppearanceSettings(): string {
   `
 }
 
-function renderLocationSettings(): string {
-  return `
-    <div class="set-group">
-      <div class="perm-row">
-        <div class="perm-copy">
-          <strong>Ubicación del teléfono</strong>
-          <span>El interruptor general de Android. Sin él no se pueden buscar las paradas cercanas.</span>
-        </div>
-        <button class="btn btn-secondary btn-sm" type="button" data-action="open-system-location">Abrir</button>
-      </div>
-      <div class="perm-row">
-        <div class="perm-copy">
-          <strong>Permisos de SALBUS</strong>
-          <span>Ubicación, notificaciones y demás permisos de la app, en los ajustes de Android.</span>
-        </div>
-        <button class="btn btn-secondary btn-sm" type="button" data-action="open-app-settings">Abrir</button>
-      </div>
-    </div>
-    ${state.geo.error ? notice('warn', state.geo.error) : ''}
-    <p class="text-tiny">
-      La ubicación solo se usa en el momento de buscar paradas cercanas (en Inicio y en Buscar)
-      y nunca sale del teléfono.
-    </p>
-  `
-}
 
 /**
  * Ayuda: el tour. Las animaciones de cada pestaña están en el botón de
  * información del banner superior, no aquí.
  */
 function renderHelpSettings(): string {
+  const subject = encodeURIComponent(`SALBUS ${APP_VERSION} · error o mejora`)
+  const body = encodeURIComponent('Describe el error o la mejora:\n\n\nPasos para reproducirlo (si es un error):\n\n\nTeléfono y versión de Android:\n')
   return `
     <button class="btn btn-primary btn-block" type="button" data-action="tour-open">
       ${icon('play')} Ver el tour de la aplicación
     </button>
-    <p class="text-muted">En cada pestaña, el botón <span class="inline-icon">${icon('info')}</span> de arriba enseña una animación de cómo se usa.</p>
+    <a class="btn btn-secondary btn-block" href="mailto:${SUPPORT_EMAIL}?subject=${subject}&amp;body=${body}">
+      ${icon('mail')} Escribir para contar un error o una mejora
+    </a>
+    <p class="text-muted">En cada pestaña, el botón <span class="inline-icon">${icon('info')}</span> de arriba enseña una animación de cómo se usa. Para errores y mejoras: <strong>${SUPPORT_EMAIL}</strong>.</p>
   `
 }
 
-function renderLogSettings(): string {
-  return `
-    ${
-      state.logs.length === 0
-        ? '<p class="text-muted">Sin eventos registrados.</p>'
-        : `<div class="log-list">${state.logs
-            .slice(0, 60)
-            .map(
-              (entry) => `
-                <div class="log-item is-${entry.level}">
-                  <span class="log-time">${esc(formatClock(new Date(entry.at)))}</span>
-                  <span><span class="log-scope">${esc(entry.scope)}</span> · ${esc(entry.message)}</span>
-                </div>
-              `,
-            )
-            .join('')}</div>`
-    }
-    ${
-      state.logs.length === 0
-        ? ''
-        : `<button class="btn btn-secondary btn-sm set-inline-btn" type="button" data-action="clear-logs">${icon('trash')} Vaciar registro</button>`
-    }
-  `
-}
 
-/** Lo que solo se LEE: origen de los datos, consultas y frecuencias. */
-function renderSettingsFacts(): string {
-  const health = getClientHealth()
-  const network = state.network
 
-  return `
-    <p class="text-tiny">
-      Cómo funciona por dentro: de dónde salen los datos, cada cuánto se piden y cuántas
-      consultas lleva la app.
-    </p>
-
-    <section class="set-sub">
-      <h3 class="set-sub-title">Origen de los datos</h3>
-      <p class="set-sub-lead">Datos de terceros: SALBUS no es una app oficial</p>
-      <div class="set-sub-body">
-        <dl class="kv">
-          <dt>Llegadas en tiempo real</dt><dd>Web del operador</dd>
-          <dt>Líneas y recorridos</dt><dd>${network?.lineCount ?? 0} líneas · ${network?.directionCount ?? 0} sentidos</dd>
-          <dt>Red descargada</dt><dd>${esc(network ? new Date(network.generatedAt).toLocaleDateString('es-ES') : '—')}</dd>
-        </dl>
-        ${state.scheduleError ? notice('warn', state.scheduleError) : ''}
-      </div>
-    </section>
-
-    ${renderScheduleFeedCard()}
-
-    <section class="set-sub">
-      <h3 class="set-sub-title">Consultas a la fuente</h3>
-      <p class="set-sub-lead">La app espacia las peticiones para no ser bloqueada</p>
-      <div class="set-sub-body">
-        <dl class="kv">
-          <dt>Espaciado sostenido</dt><dd>${(health.spacingMs / 1000).toFixed(1)} s</dd>
-          <dt>Consultas listas ya</dt><dd>${health.tokens}</dd>
-          <dt>En cola</dt><dd>${health.queued}</dd>
-
-          <dt>Consultas realizadas</dt><dd>${health.requestCount}</dd>
-          <dt>Bloqueos recibidos</dt><dd>${health.throttleEvents}</dd>
-          <dt>Errores de red</dt><dd>${health.errorCount}</dd>
-        </dl>
-        <p class="text-tiny">
-          La web del operador no limita con un cronómetro sino con un cupo: admite unas 6–8 consultas
-          seguidas y luego va reponiendo. SALBUS lleva su propia cuenta, más corta que la medida,
-          para poder aprovechar esa ráfaga sin llegar al bloqueo: las primeras salen enseguida y
-          después se sostiene el ritmo de una cada ${(MIN_REQUEST_SPACING_MS / 1000).toFixed(0)} s.
-          Siempre queda una consulta apartada para la parada que estés mirando, que nunca hace cola.
-        </p>
-
-      </div>
-    </section>
-
-    ${renderRefreshRulesCard()}
-
-  `
-}
-
-/**
- * Horario programado: de donde sale, que fechas cubre y el boton para buscar
- * uno nuevo a mano (la busqueda automatica no dice nada si falla).
- */
-function renderScheduleFeedCard(): string {
-  const origin = state.scheduleOrigin
-  const check = state.scheduleCheck
-  const now = new Date()
-
-  return `
-    <section class="set-sub">
-      <h3 class="set-sub-title">Horario programado</h3>
-      <p class="set-sub-lead">Se descarga solo el vigente cada pocos días</p>
-      <div class="set-sub-body">
-        ${state.schedule ? renderScheduleOrigin() : ''}
-        <dl class="kv">
-          <dt>Origen</dt><dd>${
-            !origin
-              ? state.scheduleLoading ? 'cargando…' : 'no disponible'
-              : origin.kind === 'downloaded'
-                ? 'Descargado'
-                : 'Incluido en la app (reserva)'
-          }</dd>
-          ${
-            origin?.kind === 'downloaded' && origin.downloadedAt !== null
-              ? `<dt>Descargado</dt><dd>${esc(formatFeedAge(origin.downloadedAt, now))}</dd>`
-              : ''
-          }
-          ${
-            origin?.lastModified
-              ? `<dt>Publicado</dt><dd>${esc(new Date(origin.lastModified).toLocaleDateString('es-ES'))}</dd>`
-              : ''
-          }
-        </dl>
-        ${check.message ? notice(check.message.tone, check.message.text) : ''}
-        <div class="btn-row">
-          <button class="btn btn-secondary" type="button" data-action="check-schedule-feed" ${
-            check.checking || state.scheduleLoading ? 'disabled' : ''
-          }>
-            ${icon('refresh')} ${
-              check.checking ? 'Buscando…' : state.scheduleLoading ? 'Cargando el horario…' : 'Buscar horario nuevo'
-            }
-          </button>
-        </div>
-        <p class="text-tiny">
-          Es el GTFS que publica Salamanca de Transportes, replicado a diario por Mobility Database.
-          Cada versión cubre unas dos semanas. La app busca una nueva al abrirse si la
-          guardada caduca en menos de ${MIN_DAYS_LEFT} días o tiene más de ${Math.round(REFRESH_EVERY_MS / 86_400_000)} días;
-          sin conexión sigue con la que tenga y, en último caso, con la incluida en la app.
-        </p>
-      </div>
-    </section>
-  `
-}
 
 /**
  * Comprobacion MANUAL. La automatica del arranque se calla los errores para no
@@ -3668,240 +4154,35 @@ function renderScheduleFeedCard(): string {
 function renderUpdateCard(): string {
   const update = state.update
   const message = update.manualMessage
+  const available = update.release
 
   return `
-    <section class="set-sub">
-      <h3 class="set-sub-title">Versión de la app</h3>
-      <p class="set-sub-lead">Se publican solas en cada cambio del proyecto</p>
-      <div class="set-sub-body">
-        <dl class="kv">
-          <dt>Versión instalada</dt><dd>v${esc(state.installed.versionName)} · compilación ${state.installed.versionCode}</dd>
-          <dt>Instalar apps desconocidas</dt><dd>${update.canInstall ? 'concedido' : 'sin conceder'}</dd>
-        </dl>
-        ${message ? notice(message.tone, message.text) : ''}
-        <div class="btn-row">
-          <button class="btn btn-secondary" type="button" data-action="check-update" ${
-            update.manualChecking ? 'disabled' : ''
-          }>
-            ${icon('refresh')} ${update.manualChecking ? 'Comprobando…' : 'Buscar actualización'}
-          </button>
-          ${
-            update.canInstall
-              ? ''
-              : `<button class="btn btn-secondary" type="button" data-action="open-install-settings">
-                   ${icon('settings')} Permiso de instalación
-                 </button>`
-          }
-        </div>
-        <p class="text-tiny">
-          Android no permite que una aplicación se instale sola: SALBUS comprueba, descarga y prepara
-          la versión nueva, y el último paso lo confirmas tú en el diálogo del sistema.
-        </p>
-        <p class="text-tiny">
-          La app avisa sola de una versión nueva seis horas después de publicarse. Con
-          «Buscar actualización» la ves al momento.
-        </p>
+    <div class="upd-card${available ? ' is-available' : ''}">
+      <span class="upd-icon">${icon(available ? 'download' : 'check')}</span>
+      <div class="upd-copy">
+        <strong>${available ? `Nueva versión v${esc(available.versionName)}` : 'Tienes la última versión'}</strong>
+        <span>Instalada v${esc(state.installed.versionName)} · compilación ${state.installed.versionCode}</span>
       </div>
-    </section>
+      <button class="btn btn-secondary btn-sm" type="button" data-action="check-update" ${update.manualChecking ? 'disabled' : ''}>
+        ${update.manualChecking ? 'Buscando…' : 'Buscar'}
+      </button>
+    </div>
+    ${message ? notice(message.tone, message.text) : ''}
+    ${
+      update.canInstall
+        ? ''
+        : `<div class="perm-row">
+             <div class="perm-copy">
+               <strong>Permiso de instalación</strong>
+               <span>Necesario para instalar las versiones nuevas desde la app.</span>
+             </div>
+             <button class="btn btn-secondary btn-sm" type="button" data-action="open-install-settings">Permitir</button>
+           </div>`
+    }
+    <p class="text-tiny">La app avisa sola de cada versión nueva; el último paso de la instalación lo confirmas tú en Android.</p>
   `
 }
 
-/**
- * Cada cuánto se actualiza cada cosa, y con qué condición.
- *
- * Ninguna de estas frecuencias es un capricho: todas salen de repartir una sola
- * cola de consultas —una petición cada 2 s, que es el máximo que la fuente
- * oficial sostiene sin bloquear por IP— entre funciones que la necesitan a la
- * vez. Por eso la columna que de verdad importa no es "cada cuánto", sino
- * "cuándo": casi todo lo que aquí aparece está apagado la mayor parte del
- * tiempo, y ese es el motivo de que lo que queda encendido llegue a tiempo.
- */
-function renderRefreshRulesCard(): string {
-  const seconds = (ms: number) => `${Math.round(ms / 1000)} s`
-
-  const rows: Array<[string, string, string]> = [
-    [
-      'Paradas guardadas',
-      'una vez al abrir la app',
-      'Una pasada por todas, en serie, para que la primera que despliegues ya tenga sus tiempos.',
-    ],
-    [
-      'Parada desplegada',
-      seconds(FRESHNESS.focused),
-      'Solo la que esté abierta, y solo mientras lo esté. Plegada no enseña tiempos: pedirlos sería gastar cola para nada.',
-    ],
-    [
-      'Ficha de una parada',
-      seconds(FRESHNESS.focused),
-      'La del buscador y la del mapa. Tocar una parada en el mapa ya lanza la consulta, antes de pulsar “Ver tiempos”.',
-    ],
-    [
-      'Aviso de próximo bus',
-      seconds(FRESHNESS.focused),
-      `Solo si está activo. Con la app cerrada lo lleva el servicio en segundo plano, que consulta cada ${TRACKING_INTERVAL_SECONDS} s.`,
-    ],
-    [
-      'Por dónde viene · mirándolo',
-      seconds(FRESHNESS.routeVisible),
-      `El recorrido entero (${ROUTE_WINDOW_STOPS} paradas) mientras la pestaña Seguir está delante. Son ${ROUTE_WINDOW_STOPS * 2} s de cola por vuelta: solo se sostiene con la pantalla puesta.`,
-    ],
-    [
-      'Por dónde viene · de fondo',
-      seconds(FRESHNESS.routeBackground),
-      `Fuera de la pestaña solo se busca el "a N paradas" del aviso: con el autobús a menos de ${ROUTE_SCAN_MAX_MINUTES} min, hasta donde puede estar, y parando en la primera parada que lo tenga encima.`,
-    ],
-    ...(PUNCTUALITY_ENABLED
-      ? [[
-        'Puntualidad',
-        seconds(FRESHNESS.monitor),
-        `Solo dentro de la franja del control. Con un autobús ya entrando se aprieta a ${seconds(
-          FRESHNESS.focused,
-        )}; fuera de la franja no se consulta nada.`,
-      ] as [string, string, string]]
-      : []),
-  ]
-
-  return `
-    <section class="set-sub">
-      <h3 class="set-sub-title">Frecuencias de actualización</h3>
-      <p class="set-sub-lead">Cada cuánto se pide cada cosa, y con qué condición</p>
-      <div class="set-sub-body">
-        <div class="rule-list">
-          ${rows
-            .map(
-              ([title, rate, condition]) => `
-                <div class="rule-item">
-                  <div class="rule-head">
-                    <strong>${esc(title)}</strong>
-                    <span class="pill">${esc(rate)}</span>
-                  </div>
-                  <span class="rule-when">${esc(condition)}</span>
-                </div>
-              `,
-            )
-            .join('')}
-        </div>
-
-        <dl class="kv">
-          <dt>Entre peticiones</dt><dd>ráfaga corta y luego ${(MIN_REQUEST_SPACING_MS / 1000).toFixed(0)} s</dd>
-          <dt>Lo que estás mirando</dt><dd>tiene consulta reservada: no hace cola</dd>
-          <dt>Revisión del plan</dt><dd>cada segundo</dd>
-          <dt>Lote automático</dt><dd>como mucho uno cada ${Math.round(AUTO_CYCLE_MS / 1000)} s</dd>
-          <dt>“Al día” en pantalla</dt><dd>dato de hace menos de 40 s</dd>
-          <dt>App en segundo plano</dt><dd>${PUNCTUALITY_ENABLED ? 'solo siguen el aviso activo y la puntualidad en franja' : 'solo sigue el aviso activo'}</dd>
-        </dl>
-
-        <p class="text-tiny">
-          Una parada solo se vuelve a pedir cuando su dato pasa del tiempo indicado, así que esos
-          segundos son un máximo, no un reloj: si la cola está ocupada por algo más urgente, se
-          espera. Lo que nunca ocurre es que dos consultas salgan a la vez.
-        </p>
-      </div>
-    </section>
-  `
-}
-
-/**
- * Cómo funcionan las funciones de seguimiento, en esquema.
- *
- * Los límites (dos por modalidad, dos activas) se notan al chocar con ellos, y
- * sin explicarlos en alguna parte la ventana que pide sustituir una función
- * parece un fallo en vez de una regla.
- */
-function renderTrackingRulesCard(): string {
-  return `
-    <section class="set-sub">
-      <h3 class="set-sub-title">Seguimiento</h3>
-      <p class="set-sub-lead">Cuántas funciones puedes tener y cuántas trabajan a la vez</p>
-      <div class="set-sub-body">
-        <label class="field">
-          <span>Autobuses por aviso</span>
-          <select class="select" data-action="pick-bus-target">
-            ${Array.from({ length: TRACKING_BUS_TARGET_MAX }, (_, index) => index + 1)
-              .map(
-                (value) =>
-                  `<option value="${value}" ${value === trackingBusTarget() ? 'selected' : ''}>${
-                    value === 1 ? 'Solo el próximo' : `${value} autobuses seguidos`
-                  }</option>`,
-              )
-              .join('')}
-          </select>
-        </label>
-        <p class="text-tiny">
-          El aviso termina solo cuando ha visto pasar esa cantidad. Los avisos ya creados
-          siguen con el número que haya elegido aquí.
-        </p>
-
-        <dl class="kv">
-          <dt>Avisos a la vez</dt><dd>${MAX_TRACKING_JOBS}</dd>
-          <dt>Al crear otro</dt><dd>sustituye al que hubiera</dd>
-          <dt>Botón saltar</dt><dd>pasa a seguir al siguiente autobús de la línea</dd>
-          <dt>Fuera de la pestaña Seguir</dt><dd>sigue avisando, sin dibujar el recorrido</dd>
-          ${PUNCTUALITY_ENABLED ? '<dt>Midiendo puntualidad</dt><dd>sigue avisando, sin rastrear por dónde viene</dd>' : ''}
-        </dl>
-
-        <p class="text-tiny">
-          Un aviso hace las dos cosas que antes estaban separadas: la notificación con los minutos
-          que faltan y el recorrido parada a parada con el autobús situado en una de ellas. Para lo
-          segundo hace falta saber por qué sentido viene, y la fuente del operador nunca lo dice: cuando
-          por tu parada pasa la línea en los dos sentidos, se pregunta al crear el aviso. Por el
-          resto de paradas pasa uno solo y no hay nada que elegir.
-        </p>
-
-        ${renderSettingRow(
-          'vibrate',
-          'Vibración al acercarse',
-          `Tres toques cortos cuando faltan ${TRACKING_WARN_MINUTES} minutos, una sola vez por autobús.`,
-          state.settings.vibrateOnApproach,
-          'toggle-vibration',
-        )}
-      </div>
-    </section>
-  `
-}
-
-/**
- * Funciones en pruebas.
- *
- * Van en su propia tarjeta y no mezcladas con los ajustes de siempre: encender
- * algo experimental tiene que ser una decisión consciente, y apagarlo tiene que
- * ser fácil de encontrar cuando estorbe.
- */
-function renderExperimentalCard(): string {
-  return `
-    <section class="set-sub">
-      <h3 class="set-sub-title">Experimental</h3>
-      <p class="set-sub-lead">En pruebas: puede cambiar o desaparecer</p>
-      <div class="set-sub-body">
-        ${renderSettingRow(
-          'bus',
-          'Funciones avanzadas',
-          'Retraso, hora programada, distancia y velocidad en cada llegada, y autobuses en directo con el recorrido oficial en el mapa. Usa datos extra de la web del operador; apagado no consulta nada.',
-          state.settings.advancedFeatures,
-          'toggle-advanced',
-        )}
-        ${
-          ROUTE_PLANNER_ENABLED
-            ? `${renderSettingRow(
-                'map',
-                'Cómo llegar',
-                'Cálculo de rutas en autobús entre dos puntos, dentro de la pestaña Info. Apagado no consume nada.',
-                state.settings.experimentalMaps,
-                'toggle-maps',
-              )}
-        <p class="text-tiny">
-          Las rutas se calculan con el recorrido publicado de las líneas, así que los minutos son
-          estimaciones y no horarios en firme. No consulta los tiempos de llegada en tiempo real:
-          esa cola es para los seguimientos de próximo bus. El otro apartado de Info, los horarios
-          de cada línea, no depende de este interruptor: sale del horario del operador que ya viaja
-          dentro de la aplicación.
-        </p>`
-            : ''
-        }
-      </div>
-    </section>
-  `
-}
 
 function renderSettingRow(
   iconName: string,
@@ -3928,7 +4209,7 @@ function renderSettingRow(
   `
 }
 
-function renderPermissionRow(title: string, description: string, granted: string, action: string): string {
+function renderPermissionRow(title: string, description: string, granted: string, action: string, badge = ''): string {
   const pill =
     granted === 'granted'
       ? '<span class="pill is-ok">Concedido</span>'
@@ -3939,7 +4220,7 @@ function renderPermissionRow(title: string, description: string, granted: string
   return `
     <div class="perm-row">
       <div class="perm-copy">
-        <strong>${esc(title)}</strong>
+        <strong>${esc(title)}${badge ? ` <span class="perm-badge${badge === 'Opcional' ? ' is-optional' : ''}">${esc(badge)}</span>` : ''}</strong>
         <span>${esc(description)}</span>
       </div>
       ${
@@ -4058,19 +4339,17 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
       <p>${esc(stopName(stopId))}</p>
     </div>
 
-    <label class="field">
-      <span>Línea</span>
-      <select class="select" data-action="draft-line" data-stop="${esc(stopId)}">
-        ${lines
-          .map(
-            (line) =>
-              `<option value="${esc(line.lineId)}" ${line.lineId === selectedLineId ? 'selected' : ''}>${esc(
-                line.name,
-              )}</option>`,
-          )
-          .join('')}
-      </select>
-    </label>
+    ${renderPicker({
+      id: 'draft-line',
+      action: 'draft-line',
+      label: 'Línea',
+      title: 'Elige la línea',
+      iconName: 'route',
+      value: selectedLineId,
+      placeholder: 'Elige una línea',
+      options: lineOptions(lines),
+      attrs: `data-stop="${esc(stopId)}"`,
+    })}
 
     ${
       // El sentido se pregunta cuando de verdad hay algo que elegir. En un
@@ -4082,24 +4361,16 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
       purpose === 'tracking' && trackingDirectionOptions(stopId, selectedLineId).length < 2
         ? ''
         : `
-      <label class="field">
-        <span>Sentido</span>
-        <select class="select" data-action="draft-direction">
-          ${(purpose === 'tracking' ? trackingDirectionOptions(stopId, selectedLineId) : directions)
-            .map(
-              (direction) =>
-                `<option value="${esc(direction.key)}" ${
-                  direction.key === state.draft.directionKey ? 'selected' : ''
-                }>${esc(directionLabel(direction))}</option>`,
-            )
-            .join('')}
-          ${
-            purpose === 'monitor'
-              ? `<option value="" ${state.draft.directionKey ? '' : 'selected'}>Todos los sentidos</option>`
-              : ''
-          }
-        </select>
-      </label>
+      ${renderPicker({
+        id: 'draft-direction',
+        action: 'draft-direction',
+        label: 'Sentido',
+        title: 'Elige el sentido',
+        iconName: 'chevron',
+        value: state.draft.directionKey,
+        placeholder: purpose === 'monitor' ? 'Todos los sentidos' : 'Elige un sentido',
+        options: directionOptions(purpose === 'tracking' ? trackingDirectionOptions(stopId, selectedLineId) : directions),
+      })}
       ${
         purpose === 'monitor'
           ? '<span class="text-tiny">El horario programado se filtra por el sentido elegido; sin él las salidas de ida y vuelta se mezclan.</span>'
@@ -4116,18 +4387,19 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
       // que es justo el dato con el que se decide.
       purpose === 'tracking'
         ? `
-      <label class="field">
-        <span>Autobús</span>
-        <select class="select" data-action="draft-skip">
-          ${[0, 1]
-            .map(
-              (skip) => `<option value="${skip}" ${state.draft.skip === skip ? 'selected' : ''}>${esc(
-                `${skip + 1}º autobús disponible · ${draftBusEta(stopId, selectedLineId, skip)}`,
-              )}</option>`,
-            )
-            .join('')}
-        </select>
-      </label>
+      ${renderPicker({
+        id: 'draft-skip',
+        action: 'draft-skip',
+        label: 'Autobús',
+        iconName: 'bus',
+        value: String(state.draft.skip),
+        placeholder: 'Elige',
+        options: [0, 1].map((skip) => ({
+          value: String(skip),
+          label: `${skip + 1}º autobús disponible`,
+          hint: draftBusEta(stopId, selectedLineId, skip),
+        })),
+      })}
     `
         : ''
     }

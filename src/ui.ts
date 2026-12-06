@@ -27,7 +27,11 @@ const ICONS: Record<string, string> = {
   settings:
     '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 9 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
-  bus: '<rect x="4" y="3" width="16" height="14" rx="3"/><path d="M4 9h16"/><circle cx="8" cy="13.5" r="1.2"/><circle cx="16" cy="13.5" r="1.2"/><path d="M6 17v2.5M18 17v2.5"/>',
+  // Misma silueta que el logo (favicon.svg): carroceria redondeada, parabrisas,
+  // dos faros, parrilla y las ruedas asomando por debajo.
+  bus: '<rect x="5" y="3" width="14" height="14.5" rx="3.5"/><path d="M5 10.5h14"/><path d="M8.5 14h1M14.5 14h1"/><path d="M8 17.5v2.5M16 17.5v2.5"/>',
+  card: '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M2.5 10h19M6 15h4"/>',
+  external: '<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   bell: '<path d="M18 8a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7"/><path d="M10.5 20a2 2 0 0 0 3 0"/>',
   bellOff: '<path d="M18 8a6 6 0 0 0-9.3-5"/><path d="M6 9c0 6-2 7-2 7h13"/><path d="m3 3 18 18"/>',
   trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M5 7l1 13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-13"/><path d="M9 7V4h6v3"/>',
@@ -41,6 +45,7 @@ const ICONS: Record<string, string> = {
   warn: '<path d="M10.3 4 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
   check: '<path d="m5 13 4 4L19 7"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  fit: '<path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/><circle cx="9" cy="15" r="1.4"/><circle cx="15" cy="9" r="1.4"/><path d="m10 14 4-4"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   activity: '<path d="M3 12h4l3 8 4-16 3 8h4"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
@@ -66,16 +71,23 @@ const ICONS: Record<string, string> = {
   shield: '<path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.2 7.5 9.5 4.3-1.3 7.5-5 7.5-9.5V6z"/><path d="m9 12 2 2 4-4"/>',
 swap: '<path d="M7 4v16"/><path d="m4 7 3-3 3 3"/><path d="M17 20V4"/><path d="m14 17 3 3 3-3"/>',
   /** Calendario: hora programada de una llegada. */
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m4 7 8 6 8-6"/>',
+  /** Widget de la pantalla de inicio: cuatro bloques. */
+  widget: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13.5v6M13.5 16.5h6"/>',
+  calendar: '<rect x="4" y="5" width="16" height="15" rx="2.5"/><path d="M4 10h16M8.5 3v4M15.5 3v4"/><path d="M8 14h2M14 14h2M8 17h2"/>',
   timetable: '<rect x="4" y="5" width="16" height="15" rx="2.5"/><path d="M4 10h16M8.5 3v4M15.5 3v4"/>',
   /** Velocimetro: velocidad del autobus. */
   gauge: '<path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="m12 14 3.5-4.5"/><circle cx="12" cy="14.5" r="1.2"/>',
 }
 
+/** El autobús lleva un trazo algo más fino que el resto de iconos. */
+const BUS_STROKE = 1.5
+
 export function icon(name: keyof typeof ICONS | string, extraClass = ''): string {
   const body = ICONS[name] ?? ICONS.info
   // width/height explicitos: sin ellos un SVG sin dimensionar por CSS se estira
   // hasta romper la maquetacion. Las reglas de CSS los sobrescriben cuando toca.
-  return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${
+  return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="${name === 'bus' ? BUS_STROKE : 1.8}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${
     extraClass ? ` class="${esc(extraClass)}"` : ''
   }>${body}</svg>`
 }
@@ -221,8 +233,12 @@ export function feedPill(feed: StopFeed | undefined): string {
     return `<span class="pill">Sin consultar</span>`
   }
 
+  // «En vivo» / «Sin conexión» y, debajo de la misma pastilla, cuándo llegó
+  // el último dato («actualizado hace …»).
+  const updated = `actualizado ${formatAge(feed.fetchedAt)}`
+
   if (feed.status === 'ok') {
-    return `<span class="pill is-ok is-live">En vivo · ${esc(formatAge(feed.fetchedAt))}</span>`
+    return `<span class="pill is-ok is-live">En vivo · ${esc(updated)}</span>`
   }
 
   if (feed.status === 'empty') {
@@ -230,8 +246,8 @@ export function feedPill(feed: StopFeed | undefined): string {
   }
 
   if (feed.status === 'throttled') {
-    const cause = feed.staleCause === 'network' ? 'Sin conexión momentánea' : 'Fuente saturada'
-    return `<span class="pill is-warn">${cause} · dato de ${esc(formatAge(feed.fetchedAt))}</span>`
+    const cause = feed.staleCause === 'network' ? 'Sin conexión' : 'Fuente saturada'
+    return `<span class="pill is-warn">${cause} · ${esc(updated)}</span>`
   }
 
   return `<span class="pill is-error">Sin conexión</span>`
@@ -311,4 +327,14 @@ export function notice(tone: 'info' | 'warn' | 'error', message: string): string
   const toneClass = tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''
   const iconName = tone === 'info' ? 'info' : 'warn'
   return `<div class="notice${toneClass}">${icon(iconName)}<span>${esc(message)}</span></div>`
+}
+
+/**
+ * Fila de carga con la silueta de una llegada: distintivo, dos renglones y la
+ * cifra. Un brillo la recorre (solo `transform`, barato) y las filas entran
+ * escalonadas, asi que la espera se lee como "viene contenido" y no como un
+ * bloque gris.
+ */
+export function skeletonRow(): string {
+  return `<div class="skeleton-row" aria-hidden="true"><i class="sk-chip"></i><span class="sk-lines"><i></i><i></i></span><i class="sk-eta"></i></div>`
 }

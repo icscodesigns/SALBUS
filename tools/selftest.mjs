@@ -865,7 +865,7 @@ async function main() {
     check('un bloqueo vacía el cupo en vez de encadenar otro',
       /function registerThrottle\(\)[\s\S]{0,400}tokens = 0/.test(arrivalsSource))
     check('tras un bloqueo el cupo se repone más despacio',
-      /const rate = spacingMs > MIN_REQUEST_SPACING_MS \? spacingMs : REFILL_MS/
+      /const rate = spacingMs > spacingFloor\(\) \? spacingMs : REFILL_MS/
         .test(arrivalsSource))
 
     // El aviso de "~N s" tiene que contar la rafaga, o promete el doble de
@@ -1032,7 +1032,7 @@ async function main() {
     {
       const tourSrc = viewsSrc.slice(viewsSrc.indexOf('const TOUR: TourStep[]'), viewsSrc.indexOf('export const TOUR_STEPS'))
       check('el tour es el de antes, sin animaciones: un paso por pestaña y nada de Puntualidad ni Cómo llegar',
-        ['Inicio', 'Buscar', 'Seguir', 'Tráfico', 'Info'].every((title) => tourSrc.includes(`title: '${title}'`))
+        ['Inicio', 'Buscar', 'Seguir', 'Tráfico', 'Horarios'].every((title) => tourSrc.includes(`title: '${title}'`))
           && !/Puntualidad|Cómo llegar/.test(tourSrc)
           && !/renderInfographic/.test(viewsSrc.slice(viewsSrc.indexOf('function renderTour('), viewsSrc.indexOf('function renderHelpDialog(')))
           && viewsSrc.includes('export const TOUR_STEPS = TOUR.length'))
@@ -1214,7 +1214,7 @@ async function main() {
   // Repetir la parada o el contador "Autobús 1 de 1" solo alargaba el texto.
   check('el aviso de proximo bus no repite datos en el cuerpo',
     !service.includes('private String progress(Job job)')
-      && service.includes('private String body(Job job)'))
+      && service.includes('private String body(Job job, String status)'))
   check('el aviso lleva la hora de actualizacion en hh:mm',
     service.includes('new SimpleDateFormat("HH:mm"'))
 
@@ -1578,7 +1578,7 @@ async function main() {
         && viewsSource.includes('if (!state.settings.experimentalMaps)')
         && viewsSource.includes("'Cómo llegar está apagado'"))
     check('la pestana Info existe siempre, sin depender del experimento',
-      viewsSource.includes("{ id: 'info', label: 'Info', iconName: 'info' }")
+      viewsSource.includes("{ id: 'info', label: 'Horarios', iconName: 'timetable' }")
         && /function visibleTabs\(\): TabDefinition\[\] \{\s*\n\s*return TABS/.test(viewsSource))
     check('una pestana Mapas guardada aterriza en Info',
       /\['inicio', 'buscar', 'seguimiento', 'trafico', 'info', 'ajustes'\]/.test(stateSource)
@@ -1590,7 +1590,7 @@ async function main() {
       /export const PUNCTUALITY_ENABLED: boolean = false/.test(stateSource)
         && /export const ROUTE_PLANNER_ENABLED: boolean = false/.test(stateSource))
     check('la barra es Inicio, Buscar, Seguir, Trafico e Info',
-      /\{ id: 'seguimiento', label: 'Seguir'[^\n]*\n\s*\{ id: 'monitor'[^\n]*\n\s*\{ id: 'trafico', label: 'Tráfico'[^\n]*\n\s*\{ id: 'info', label: 'Info'/
+      /\{ id: 'seguimiento', label: 'Seguir'[^\n]*\n\s*\{ id: 'monitor'[^\n]*\n\s*\{ id: 'trafico', label: 'Tráfico'[^\n]*\n\s*\{ id: 'info', label: 'Horarios'/
         .test(viewsSource)
         && viewsSource.includes("TABS.filter((tab) => tab.id !== 'monitor' || PUNCTUALITY_ENABLED)"))
     check('con la puntualidad apagada no se carga ni se manda ningun control',
@@ -1599,11 +1599,10 @@ async function main() {
       /case 'stop-actions':[\s\S]{0,400}if \(!PUNCTUALITY_ENABLED\) \{\s*openPickLine\(stopId, 'tracking'\)/
         .test(mainSource))
     check('Trafico lleva el informe de cortes e Info solo los horarios',
-      /function renderTrafico\(\)[\s\S]{0,400}renderTrafficCutsSection\(\)/.test(viewsSource)
-        && /if \(!ROUTE_PLANNER_ENABLED\) \{\s*return `\$\{header\}\$\{renderLegalNotice\(\)\}\$\{renderLineInfo\(\)\}`/.test(viewsSource))
-    check('"Ver detalle" de los cortes lleva a la pestana Trafico',
-      (await readSource(path.join(projectRoot, 'src', 'traffic-view.ts')))
-        .includes('data-tab="trafico">Ver detalle'))
+      /function renderTrafico\(\)[\s\S]{0,600}renderTrafficCutsSection\(DESIGN\.traffic\)/.test(viewsSource)
+        && /if \(!ROUTE_PLANNER_ENABLED\) \{\s*return `\$\{header\}\$\{renderLineInfo\(\)\}\$\{renderScheduleFoot\(\)\}`/.test(viewsSource))
+    check('"Ver detalles" de los cortes en Inicio lleva a la pestana Trafico',
+      /class="hero-cuts-btn"[^>]*data-action="tab" data-tab="trafico"/.test(viewsSource))
     check('al salir de la pestana se suelta el mapa y la ubicacion',
       mainSource.includes('function closeMaps()')
         && mainSource.includes("if (previous === 'info' && tab !== 'info')")
@@ -1834,11 +1833,11 @@ async function main() {
     // Las frecuencias viven en un solo sitio porque Ajustes las enseña.
     check('las frecuencias se cuentan en un solo sitio',
       /export const FRESHNESS = \{/.test(stateSource)
-        && viewsSource.includes('FRESHNESS.routeVisible')
         && !/const FRESHNESS = \{/.test(mainSource))
-    check('Ajustes explica las frecuencias y sus condiciones',
+    check('Ajustes deja cambiar las frecuencias con confirmación',
       viewsSource.includes('Frecuencias de actualización')
-        && viewsSource.includes('function renderRefreshRulesCard()'))
+        && viewsSource.includes('function renderRefreshSettings()')
+        && viewsSource.includes('function renderRefreshDialog()'))
 
     // Ya no hay pausa: en su lugar, saltar al siguiente autobus.
     check('el aviso ya no tiene pausa ni reanudar',
@@ -1855,8 +1854,9 @@ async function main() {
     check('midiendo puntualidad el aviso sigue dando la hora',
       !mainSource.includes('pauseFollows')
         && mainSource.includes('const measuring = anyMonitorWindowOpen()'))
-    check('midiendo puntualidad no se rastrea el recorrido',
-      mainSource.includes('trackingServiceActive || measuring'))
+    check('ya no se rastrean las paradas anteriores (seguimiento por posición)',
+      mainSource.includes('void measuring')
+        && !mainSource.includes('watchingRoute ? FRESHNESS.routeVisible'))
 
     // El registro de puntualidad: la respuesta a "por que no se apunta nada".
     check('cada control deja registro de lo que ve',
@@ -2014,9 +2014,10 @@ async function main() {
 
     // La tarjeta del aviso lleva dentro el recorrido; la de Inicio no, que es
     // un vistazo y no la pantalla donde se va a mirar por donde viene.
-    check('la tarjeta del aviso dibuja el recorrido',
+    check('la tarjeta del aviso dibuja el panel de seguimiento',
       viewsSource.includes('function renderTrackingCard(')
-        && viewsSource.includes('renderTrackingRoute(tracking)')
+        && viewsSource.includes('renderTrackingA(tracking, arrival, live)')
+        && viewsSource.includes('renderTrackingB(tracking, arrival, live)')
         && viewsSource.includes('renderTrackingCard(job)'))
     check('Inicio sigue siendo un vistazo, sin recorrido',
       viewsSource.includes('renderTrackingBanner(job)')
@@ -2035,19 +2036,13 @@ async function main() {
         && /visibilitychange[\s\S]{0,400}void syncRouteWatch\(\)/.test(mainSource))
 
     // Fuera de la pestana se degrada: sigue avisando, deja de dibujar.
-    check('el recorrido entero solo se pide mirándolo',
-      mainSource.includes("return state.tab === 'seguimiento' && document.visibilityState === 'visible'")
-        && mainSource.includes('const watchingRoute = isWatchingRoute()')
-        && mainSource.includes('watchingRoute ? FRESHNESS.routeVisible : FRESHNESS.routeBackground'))
+    check('la posición del autobús solo se pide con Inicio o Seguir delante',
+      mainSource.includes("state.tab !== 'seguimiento' && state.tab !== 'inicio'")
+        && mainSource.includes("refreshIntervalMs('trackingBuses')"))
     // La ventana es la misma mire quien mire: lo que cambia es hasta donde se
     // llega dentro de ella. Fuera de la pestana se corta al encontrarlo.
-    check('la ventana de busqueda es siempre la misma',
-      mainSource.includes('ROUTE_WINDOW_STOPS + 1')
-        && !mainSource.includes('routeScanDepth'))
-    check('fuera de la pestaña la búsqueda para en el autobús',
-      mainSource.includes('located.add(scan.jobId)')
-        && mainSource.includes('shouldSkip: (stopId) =>')
-        && mainSource.includes('watchingRoute ? undefined : { jobId: job.id, lineId: job.lineId }'))
+    check('el servicio nativo ya no recibe paradas que rastrear',
+      /function trackingRouteStops\(_job: TrackingJob\): string\[\] \{[\s\S]{0,300}return \[\]/.test(mainSource))
     check('salir de la pestaña Seguir ya no pausa nada',
       !mainSource.includes('pauseFollows'))
   }
@@ -2197,8 +2192,8 @@ async function main() {
 
       check('al pasar un autobús se olvida dónde estaba',
         /job\.warnedAt3 = false;\s*\n\s*\/\/[\s\S]{0,180}?job\.stopsAway = -1;/.test(service))
-      check('el recuento va detrás del tiempo en el título',
-        service.includes('title = title + " · " + where;'))
+      check('el recuento va detrás del tiempo en el estado',
+        service.includes('status = status + " · " + where;'))
     }
 
     // Sobre la red real: la pregunta tiene que ser la excepcion, no la norma.
@@ -2275,7 +2270,7 @@ async function main() {
         const pluginSource = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java',
           'com', 'icuas', 'salbus', 'BusTrackingPlugin.java'))
         check('al crear el aviso se puede elegir el segundo autobús',
-          viewsSource.includes('data-action="draft-skip"') && mainSource.includes("if (action === 'draft-skip')"))
+          viewsSource.includes("action: 'draft-skip'") && mainSource.includes("if (action === 'draft-skip')"))
         check('la tarjeta enseña el autobús que se sigue, no el primero',
           viewsSource.includes('return line[job.skip] ?? null')
             && !viewsSource.includes('feed?.arrivals.find((item) => item.lineId === tracking.lineId)'))
@@ -2293,7 +2288,7 @@ async function main() {
             && pluginSource.includes('public void skip(PluginCall call)')
             && mainSource.includes('await BusTracking.skip({ jobId: id })'))
         check('cada opción de autobús dice cuánto le falta',
-          viewsSource.includes('º autobús disponible · ${draftBusEta(stopId, selectedLineId, skip)}'))
+          viewsSource.includes('hint: draftBusEta(stopId, selectedLineId, skip)'))
         check('web y servicio admiten el mismo número de saltos',
           /export const MAX_TRACKING_SKIP = (\d+)/.exec(await readSource(path.join(projectRoot, 'src', 'state.ts')))?.[1]
             === /public static final int MAX_SKIP = (\d+);/.exec(serviceSource)?.[1])
@@ -2308,14 +2303,14 @@ async function main() {
 
       // Una sola implementacion de la regla: dos situarian el mismo autobus en
       // dos sitios distintos con los mismos datos delante.
-      check('el recorrido dibujado y el recuento comparten el localizador',
-        viewsSource.includes('const busIndex = locateBusInWindow(windowStops, tracking.lineId)')
-          && viewsSource.includes('locateBusInWindow(window, job.lineId)'))
+      check('el panel y el recuento comparten el cálculo por posición',
+        viewsSource.includes('return trackingLive(job)?.window.stopsAway ?? null')
+          && viewsSource.includes('trackingWindow(stops, targetIndex, bus, 5, 3, fromSource)'))
 
       // Con el servicio vivo el rastreo es suyo: hacerlo dos veces seria el
       // doble de peticiones y dos recuentos capaces de discrepar.
-      check('la web no rastrea a la vez que el servicio',
-        mainSource.includes('!job.directionKey || trackingServiceActive'))
+      check('la web no consulta paradas para rastrear el recorrido',
+        !mainSource.includes('!job.directionKey || trackingServiceActive'))
       check('el servicio manda su recuento a la pantalla',
         mainSource.includes("state.trackingStopsAway[update.jobId] = { stopsAway: update.stopsAway"))
       check('un aviso en pausa no arrastra su última localización',
@@ -2325,17 +2320,18 @@ async function main() {
     }
   }
 
-  section('13 · Widget de paradas favoritas')
+  section('13 · Widget de accesos directos')
 
   {
     const androidJava = (file) => path.join(
       projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', file)
 
-    const widgetJava = await readSource(androidJava('FavouritesWidget.java'))
-    const storeJava = await readSource(androidJava('WidgetStore.java'))
+    const widgetJava = await readSource(androidJava('ShortcutWidget.java'))
+    const storeJava = await readSource(androidJava('ShortcutStore.java'))
+    const pluginJava = await readSource(androidJava('WidgetPlugin.java'))
     const widgetInfo = await readSource(
       path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'xml',
-        'widget_favourites_info.xml'),
+        'widget_shortcuts_info.xml'),
     )
     const widgetTs = await readSource(
       path.join(projectRoot, 'src', 'services', 'widget.ts'))
@@ -2345,105 +2341,56 @@ async function main() {
 
     const number = (source, pattern) => Number(pattern.exec(source)?.[1] ?? -1)
 
-    // Sin el receptor declarado el widget no existe para el lanzador: no sale
-    // en la lista de widgets y nadie puede llegar a colocarlo.
-    check('el widget está declarado en el manifiesto',
-      appManifest.includes('android:name=".FavouritesWidget"')
-        && appManifest.includes('android.appwidget.action.APPWIDGET_UPDATE')
-        && appManifest.includes('@xml/widget_favourites_info'))
+    check('el widget de accesos y su selector están declarados en el manifiesto',
+      appManifest.includes('android:name=".ShortcutWidget"')
+        && appManifest.includes('@xml/widget_shortcuts_info')
+        && appManifest.includes('android:name=".ShortcutPickerActivity"')
+        && appManifest.includes('android.appwidget.action.APPWIDGET_CONFIGURE'))
 
-    // El tamaño personalizable del widget es justo esto: sin `vertical` el
-    // número de paradas quedaría clavado en el que cupiera al colocarlo.
-    check('el widget se puede redimensionar a lo alto',
-      /resizeMode="[^"]*vertical/.test(widgetInfo))
+    check('el widget de paradas favoritas anterior ya no existe',
+      !appManifest.includes('FavouritesWidget'))
 
-    // El tope de la web y el de la copia nativa tienen que ser el mismo: si la
-    // web mandara menos, el widget más grande saldría con huecos.
-    check('web y widget cuentan las mismas paradas como máximo',
-      number(widgetTs, /WIDGET_MAX_STOPS = (\d+)/) === number(storeJava, /MAX_STOPS = (\d+)/)
-        && number(widgetTs, /WIDGET_MAX_STOPS = (\d+)/) === 4)
+    check('el widget se puede redimensionar a lo ancho y a lo alto',
+      /resizeMode="horizontal\|vertical"/.test(widgetInfo))
 
-    // La altura mínima vive en dos archivos —la ficha del widget y el cálculo
-    // de filas—; si dejan de coincidir se dibujan filas que no caben.
-    check('la altura mínima del widget dice lo mismo en los dos sitios',
-      number(widgetInfo, /minResizeHeight="(\d+)dp"/)
-        === number(widgetJava, /MIN_HEIGHT_DP = (\d+)/))
+    check('los accesos se añaden desde el propio widget y se pueden editar',
+      /widgetFeatures="[^"]*reconfigurable/.test(widgetInfo)
+        && /widgetFeatures="[^"]*configuration_optional/.test(widgetInfo))
 
-    // Y el ancho mínimo, por lo mismo: es el que decide si al nombre de la
-    // parada le queda sitio una vez puestas la insignia y la campana.
-    check('el ancho mínimo del widget dice lo mismo en los dos sitios',
-      number(widgetInfo, /minResizeWidth="(\d+)dp"/)
-        === number(widgetJava, /MIN_WIDTH_DP = (\d+)/))
+    check('web y widget cuentan los mismos huecos como máximo',
+      number(widgetTs, /WIDGET_MAX_SLOTS = (\d+)/) === number(storeJava, /MAX_SLOTS = (\d+)/)
+        && number(storeJava, /MAX_SLOTS = (\d+)/) === 4)
 
-    // En un widget estrecho la fila se queda en una línea. Con el umbral por
-    // debajo del ancho mínimo no se estrecharía nunca, y volvería el «Avisarme
-    // d...» que le come el sitio al nombre de la parada.
-    check('el widget más estrecho posible enseña la fila en una sola línea',
-      number(widgetJava, /COMPACT_WIDTH_DP = (\d+)/)
-        > number(widgetJava, /MIN_WIDTH_DP = (\d+)/))
+    // Un hueco por celda de ancho: 2 en 2x1, 3 en 3x1 y 4 en 4x1 o 4x2.
+    const cell = number(widgetJava, /CELL_DP = (\d+)/)
+    const slotsFor = (w) => Math.max(2, Math.min(4, Math.round((w + 30) / cell)))
+    check('cada celda de ancho añade un acceso (2 a 4)',
+      slotsFor(110) === 2 && slotsFor(180) === 3 && slotsFor(250) === 4 && slotsFor(600) === 4
+        && slotsFor(2 * 90) <= 3 && slotsFor(4 * 90) === 4,
+      `110dp ${slotsFor(110)} · 180dp ${slotsFor(180)} · 250dp ${slotsFor(250)}`)
 
-    const minRow = number(widgetJava, /MIN_ROW_DP = (\d+)/)
-    const gap = number(widgetJava, /ROW_GAP_DP = (\d+)/)
-    const chrome = number(widgetJava, /BOX_PADDING_DP = (\d+)/) + number(widgetJava, /HEADER_DP = (\d+)/)
-    const minHeight = number(widgetJava, /MIN_HEIGHT_DP = (\d+)/)
-    const rowsFor = (height) =>
-      Math.max(1, Math.min(4, Math.floor((Math.max(height, minHeight) - chrome + gap) / minRow)))
+    check('cada hueco abre el suyo',
+      widgetJava.includes('widgetId * 20 + slot') && widgetJava.includes('widgetId * 20 + 10 + slot'))
 
-    // Alturas de la rejilla del lanzador: n celdas de alto miden 70n-30 dp.
-    check('cada celda de alto añade una parada al widget',
-      rowsFor(110) === 1 && rowsFor(180) === 2 && rowsFor(250) === 3 && rowsFor(320) === 4,
-      `110dp ${rowsFor(110)} · 180dp ${rowsFor(180)} · 250dp ${rowsFor(250)} · 320dp ${rowsFor(320)}`)
+    check('el acceso lleva parada, línea y sentido hasta la web',
+      pluginJava.includes('shortcut.put("directionKey"') && widgetTs.includes('Widget.pendingShortcut()'))
 
-    // Las paradas se reparten el alto entero: sin el peso en la raíz de la
-    // fila volvería el hueco en blanco bajo la última parada.
-    const widgetRow = await readSource(
-      path.join(projectRoot, 'android', 'app', 'src', 'main', 'res', 'layout',
-        'widget_favourites_row.xml'),
-    )
-    check('las paradas del widget llenan todo el alto',
-      /<FrameLayout[^>]*android:layout_height="0dp"[^>]*android:layout_weight="1"/.test(widgetRow))
-    check('por muy grande que se haga no enseña una quinta parada',
-      rowsFor(600) === 4)
+    check('tocar un acceso empieza a seguir el bus y lleva a Seguir',
+      /async function openWidgetShortcut[\s\S]{0,1600}?createTracking\(shortcut\.stopId, shortcut\.lineId/.test(main)
+        && /async function openWidgetShortcut[\s\S]{0,1800}?goToTab\('seguimiento'\)/.test(main))
 
-    // Dos PendingIntent se consideran el mismo cuando coinciden acción, datos y
-    // código: los extras NO cuentan. Sin un código por fila, las cuatro paradas
-    // acabarían abriendo la primera.
-    check('cada parada del widget abre la suya',
-      widgetJava.includes('widgetId * (WidgetStore.MAX_STOPS + 1) + index'))
-
-    // Lo que promete el widget: pulsar una parada lleva al aviso de ESA parada,
-    // no a su ficha.
-    check('pulsar una parada abre «Avisarme del próximo bus»',
-      /async function openWidgetStop/.test(main)
-        && /openWidgetStop[\s\S]{0,1200}?openPickLine\(stopId, 'tracking'\)/.test(main))
-
-    // Es la MISMA hoja que dentro de la app, con su pregunta de cuál se
-    // sustituye cuando ya no caben más avisos. Dos versiones de la misma
-    // ventana acabarían ofreciendo cosas distintas.
-    check('desde el widget también se puede sustituir el aviso en marcha',
-      /openWidgetStop[\s\S]{0,1200}?openPickLine\(stopId, 'tracking'\)/.test(main)
-        && !/openWidgetStop[\s\S]{0,1200}?replace-job/.test(main))
-
-    // El widget no tiene refresco propio: si una de estas tres acciones no lo
-    // avisa, se queda enseñando un nombre que ya no es el de esa parada.
     const favouriteWrites = main.split('persistFavourites()').slice(1)
     check('guardar, quitar, renombrar y reordenar una parada repintan el widget',
       favouriteWrites.filter((tail) => tail.slice(0, 140).includes('refreshWidget()')).length === 4,
       `${favouriteWrites.length} escrituras de favoritas`)
 
-    // La cuarta escritura es la limpieza de paradas desaparecidas de la red, que
-    // corre en el arranque: ahí el repintado va después, en el propio arranque.
     check('el arranque deja el widget al día',
       /dropStaleFavourites\(\)[\s\S]{0,400}?refreshWidget\(\)/.test(main))
 
-    // Pulsar el widget trae la app desde cero o desde segundo plano, y en los
-    // dos casos el aviso llegaría antes de que la página tuviera oyentes: la
-    // parada se pregunta al arrancar y al volver a primer plano.
     check('el toque en el widget se recoge al abrir y al volver a la app',
       (main.match(/void checkWidgetTap\(\)/g) ?? []).length >= 2)
-    check('la parada pulsada se atiende una sola vez',
-      widgetTs.includes('Widget.pendingStop()')
-        && main.includes('pendingWidgetStopId = null'))
+    check('el acceso tocado se atiende una sola vez',
+      main.includes('pendingWidgetShortcut = null') && pluginJava.includes('pending = null'))
   }
 
   section('14 · Cortes de tráfico del Ayuntamiento')
@@ -3033,8 +2980,8 @@ async function main() {
       check('traffic-view exporta las cuatro funciones acordadas',
         /export function initTrafficCuts\(onChange: \(\) => void\): void/.test(viewSource)
           && /export function refreshTrafficCuts\(\): void/.test(viewSource)
-          && /export function renderTrafficCutsNotice\(\): string/.test(viewSource)
-          && /export function renderTrafficCutsSection\(\): string/.test(viewSource))
+          && /export function homeTrafficSummary\(\)/.test(viewSource)
+          && /export function renderTrafficCutsSection\(variant: 'a' \| 'b'\): string/.test(viewSource))
       const serviceSource = await readSource(
         path.join(projectRoot, 'src', 'services', 'traffic-cuts.ts'))
       check('en Android la fuente se pide como texto con CapacitorHttp',
@@ -3418,8 +3365,8 @@ async function main() {
     const liveSource = await readSource(path.join(projectRoot, 'src', 'services', 'operator-live.ts'))
     const viteSource = await readSource(path.join(projectRoot, 'vite.config.ts'))
     const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
-    check('ajuste: advancedFeatures apagado por defecto y normalizado',
-      /advancedFeatures: false,/.test(stateSource) && /settings\.advancedFeatures = settings\.advancedFeatures === true/.test(stateSource))
+    check('ajuste: las funciones avanzadas están siempre encendidas',
+      /advancedFeatures: true,/.test(stateSource) && /settings\.advancedFeatures = true/.test(stateSource))
     check('operator-live no usa la cola de llegadas',
       !/from '\.\/arrivals'/.test(liveSource) && /POSITIONS_MIN_INTERVAL_MS = 15_000/.test(liveSource))
     check('vite: proxies /api/positions, /api/lines y /api/routes',

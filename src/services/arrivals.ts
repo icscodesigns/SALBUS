@@ -1,3 +1,4 @@
+import { refreshIntervalMs } from './refresh-config'
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 
 import { buildFeed, looksLikeChallenge, parseStopFeed } from './arrival-parser'
@@ -54,6 +55,11 @@ const USER_AGENT =
  * primera peticion: para eso esta la rafaga (BURST_CAPACITY).
  */
 export const MIN_REQUEST_SPACING_MS = 2_000
+
+/** Separación en vigor: la recomendada salvo que se cambie en Ajustes › Frecuencias. */
+function spacingFloor(): number {
+  return refreshIntervalMs('requestSpacing')
+}
 
 /**
  * Peticiones que pueden salir SEGUIDAS desde reposo.
@@ -201,7 +207,7 @@ let queueRunning = false
 /** Peticiones en vuelo ahora mismo; nunca mas de MAX_IN_FLIGHT. */
 let running = 0
 let lastRequestAt = 0
-let spacingMs = MIN_REQUEST_SPACING_MS
+let spacingMs = spacingFloor()
 let penaltyUntil = 0
 let backoffMs = BACKOFF_BASE_MS
 let successStreak = 0
@@ -424,7 +430,7 @@ export function estimateBatchDurationMs(stopCount: number): number {
   refillTokens()
   const free = Math.min(stopCount, Math.floor(tokens))
   const waiting = Math.max(0, stopCount - free)
-  return waiting * (spacingMs > MIN_REQUEST_SPACING_MS ? spacingMs : REFILL_MS)
+  return waiting * (spacingMs > spacingFloor() ? spacingMs : REFILL_MS)
 }
 
 
@@ -462,7 +468,7 @@ function refillTokens(): void {
 
   // Tras un 429 la reposicion se frena al mismo ritmo degradado que el
   // espaciado: el cubo no puede recuperarse mas deprisa que la fuente.
-  const rate = spacingMs > MIN_REQUEST_SPACING_MS ? spacingMs : REFILL_MS
+  const rate = spacingMs > spacingFloor() ? spacingMs : REFILL_MS
   tokens = Math.min(BURST_CAPACITY, tokens + elapsed / rate)
   tokensAt = now
 }
@@ -484,7 +490,7 @@ function waitForToken(priority: number): number {
     return 0
   }
 
-  const rate = spacingMs > MIN_REQUEST_SPACING_MS ? spacingMs : REFILL_MS
+  const rate = spacingMs > spacingFloor() ? spacingMs : REFILL_MS
   return Math.ceil(needed * rate)
 }
 
@@ -566,7 +572,7 @@ function registerThrottle(): void {
 function registerSuccess(): void {
   successStreak += 1
   if (successStreak >= RECOVERY_STREAK) {
-    spacingMs = MIN_REQUEST_SPACING_MS
+    spacingMs = spacingFloor()
     backoffMs = BACKOFF_BASE_MS
   }
 }

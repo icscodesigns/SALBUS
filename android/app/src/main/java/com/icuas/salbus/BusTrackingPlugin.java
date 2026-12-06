@@ -149,6 +149,7 @@ public class BusTrackingPlugin extends Plugin {
         intent.putExtra(BusTrackingService.EXTRA_VIBRATE,
             Boolean.TRUE.equals(call.getBoolean("vibrateOnApproach", true)));
         intent.putExtra(BusTrackingService.EXTRA_TARGET, call.getInt("busTarget", 1));
+        intent.putExtra(BusTrackingService.EXTRA_WARN_MINUTES, call.getInt("warnMinutes", 3));
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

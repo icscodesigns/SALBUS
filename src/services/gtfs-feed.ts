@@ -1,3 +1,4 @@
+import { refreshIntervalMs } from './refresh-config'
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import type JSZip from 'jszip'
 
@@ -243,7 +244,7 @@ export function downloadDue(
   if (daysBetween(today, meta.validTo) < MIN_DAYS_LEFT) {
     return { due: true, reason: 'few-days-left' }
   }
-  if (meta.downloadedAt > time + 60 * 60 * 1000 || time - meta.downloadedAt >= REFRESH_EVERY_MS) {
+  if (meta.downloadedAt > time + 60 * 60 * 1000 || time - meta.downloadedAt >= refreshIntervalMs('scheduleFeed')) {
     return { due: true, reason: 'old' }
   }
 

@@ -48,14 +48,12 @@
             arranque del movil vuelve a programarla.
         -->
         <!--
-            Widget de paradas favoritas de la pantalla de inicio.
-
-            exported="true" es obligatorio: quien lo dibuja y le manda
-            APPWIDGET_UPDATE es el lanzador, que es otra aplicacion. No expone
-            nada propio: solo responde a las difusiones del sistema de widgets.
+            Widget de accesos directos parada > linea. exported="true" es
+            obligatorio: quien lo dibuja y le manda APPWIDGET_UPDATE es el
+            lanzador, que es otra aplicacion.
         -->
         <receiver
-            android:name=".FavouritesWidget"
+            android:name=".ShortcutWidget"
             android:enabled="true"
             android:exported="true"
             android:label="@string/widget_title">
@@ -64,8 +62,24 @@
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
-                android:resource="@xml/widget_favourites_info" />
+                android:resource="@xml/widget_shortcuts_info" />
         </receiver>
+
+        <!--
+            Selector del widget: configuracion al colocarlo, «Personalizar» y el
+            boton Anadir de un hueco libre. exported porque lo abre el lanzador.
+        -->
+        <activity
+            android:name=".ShortcutPickerActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.icuas.salbus.widgetpicker"
+            android:theme="@style/ShortcutPicker"
+            android:label="@string/widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
 
         <receiver
             android:name=".BusTrackingReceiver"

@@ -188,10 +188,13 @@ const positionsInFlight = new Map<string, Promise<VehiclePosition[]>>()
  * Si se pide otra vez antes de POSITIONS_MIN_INTERVAL_MS se devuelve lo ultimo
  * que se tuvo, sin consultar: el limite lo pone este modulo, no quien llama.
  */
-export async function fetchVehiclePositions(lineId?: string): Promise<VehiclePosition[]> {
+export async function fetchVehiclePositions(
+  lineId?: string,
+  minIntervalMs = POSITIONS_MIN_INTERVAL_MS,
+): Promise<VehiclePosition[]> {
   const key = lineId ?? ''
   const last = lastPositions.get(key)
-  if (last && Date.now() - last.at < POSITIONS_MIN_INTERVAL_MS) {
+  if (last && Date.now() - last.at < minIntervalMs) {
     return last.vehicles
   }
 

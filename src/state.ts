@@ -56,15 +56,14 @@ export type InfoSection = 'llegar' | 'lineas'
  * único interruptor que se venía a tocar.
  */
 export type SettingsPanel =
+  | 'permisos'
   | 'avisos'
   | 'apariencia'
-  | 'ubicacion'
-  | 'actualizaciones'
-  | 'experimental'
-  | 'ayuda'
+  | 'frecuencias'
   | 'datos'
   | 'legal'
-  | 'registro'
+  | 'actualizaciones'
+  | 'ayuda'
 
 /** Tema de la interfaz: el del sistema, o uno fijo. */
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -185,6 +184,9 @@ export function clampBusTarget(value: number): number {
  * tiene que poder avisar con la app cerrada, cuando esta parte ni se ejecuta.
  */
 export const TRACKING_WARN_MINUTES = 3
+
+/** Minutos de aviso entre los que se puede elegir en Ajustes. */
+export const TRACKING_WARN_OPTIONS = [3, 7, 10] as const
 
 /** Monitorizacion: registra pasos reales en una franja para calcular medias. */
 export interface MonitorJob {
@@ -430,6 +432,8 @@ export interface AppState {
      * `<details>` desaparecia en el siguiente latido del reloj.
      */
     lineFilterOpen: boolean
+    /** Buscar › Parada: por nombre o número de parada, o recorriendo una línea. */
+    stopBy: 'parada' | 'linea'
   }
 
   /**
@@ -672,6 +676,9 @@ export interface AppSettings {
    */
   vibrateOnApproach: boolean
 
+  /** Minutos antes de la llegada a los que avisa la vibración (3, 7 o 10). */
+  warnMinutes: number
+
   /**
    * Autobuses que sigue un aviso antes de terminar (1 a TRACKING_BUS_TARGET_MAX).
    *
@@ -706,9 +713,10 @@ export interface AppSettings {
 
 const DEFAULT_SETTINGS: AppSettings = {
   vibrateOnApproach: true,
+  warnMinutes: TRACKING_WARN_MINUTES,
   trackingBusTarget: 1,
   experimentalMaps: false,
-  advancedFeatures: false,
+  advancedFeatures: true,
   theme: 'system',
 }
 
@@ -844,6 +852,7 @@ export const state: AppState = {
     selectedStopId: null,
     mapExpanded: false,
     lineFilterOpen: false,
+    stopBy: 'linea',
   },
 
   geo: emptyGeoState(),
@@ -1303,11 +1312,15 @@ function readSettings(): AppSettings {
   const settings = { ...DEFAULT_SETTINGS, ...stored }
   // Guardado por una version anterior (o a mano): se acota antes de usarlo.
   settings.trackingBusTarget = clampBusTarget(settings.trackingBusTarget)
+  if (!(TRACKING_WARN_OPTIONS as readonly number[]).includes(settings.warnMinutes)) {
+    settings.warnMinutes = TRACKING_WARN_MINUTES
+  }
   if (settings.theme !== 'light' && settings.theme !== 'dark') {
     settings.theme = 'system'
   }
-  // Solo un `true` de verdad enciende las funciones avanzadas.
-  settings.advancedFeatures = settings.advancedFeatures === true
+  // Las funciones que eran experimentales (retraso, hora programada, autobuses
+  // en directo…) ya son para todos: no hay interruptor que las apague.
+  settings.advancedFeatures = true
   // "Cómo llegar" deshabilitado: aunque se encendiera en una versión anterior,
   // aquí no puede quedar encendido (ni pedir ubicación, ni cargar el callejero).
   if (!ROUTE_PLANNER_ENABLED) {

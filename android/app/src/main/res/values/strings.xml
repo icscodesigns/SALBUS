@@ -6,8 +6,8 @@
     <string name="custom_url_scheme">com.icuas.bussalamanca</string>
 
     <!-- Widget de paradas favoritas. -->
-    <string name="widget_title">Mis paradas</string>
-    <string name="widget_empty">Guarda paradas en SALBUS y aparecerán aquí</string>
-    <string name="widget_row_action">Avisarme del próximo bus</string>
-    <string name="widget_description">Tus paradas guardadas, con acceso directo a «Avisarme del próximo bus».</string>
+    <string name="widget_title">Accesos directos</string>
+    <string name="widget_add">Añadir</string>
+    <string name="widget_add_plus">+ Añadir</string>
+    <string name="widget_description">Accesos directos a una línea en una de tus paradas guardadas: tócalo y empieza a seguir el próximo autobús.</string>
 </resources>

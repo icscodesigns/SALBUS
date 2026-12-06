@@ -17,6 +17,7 @@ import type {
 } from './gtfs-parse'
 import type { Network } from './network'
 import type { Arrival, ScheduleDataset, ServiceDayType } from '../types'
+import { holidayOn } from './holidays'
 
 /**
  * Horario programado a partir del GTFS estatico (`public/data/gtfs.zip`).
@@ -409,9 +410,13 @@ export function gtfsDate(at: Date): string {
 export { readCsv as readGtfsCsv, serviceDateRange, serviceDayTypes }
 export type { CsvRow as GtfsRow, GtfsDateRange }
 
+/**
+ * Tipo de horario del día: en Salamanca los festivos llevan el horario de
+ * domingos y festivos aunque caigan entre semana.
+ */
 export function currentDayType(reference = new Date()): ServiceDayType {
   const day = reference.getDay()
-  if (day === 0) {
+  if (day === 0 || holidayOn(reference)) {
     return 'sunday'
   }
   if (day === 6) {

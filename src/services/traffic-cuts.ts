@@ -607,7 +607,10 @@ async function httpGetTextOnce(url: string): Promise<{ body: string, headers: un
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
   try {
-    const response = await fetch(url, { signal: controller.signal })
+    // En desarrollo, por el proxy de Vite (vite.config.ts); en un navegador
+    // sin proxy el fetch directo falla por CORS, que es lo esperado.
+    const target = (import.meta as { env?: { DEV?: boolean } }).env?.DEV && url === TRAFFIC_CUTS_URL ? '/api/traffic-cuts' : url
+    const response = await fetch(target, { signal: controller.signal })
     if (!response.ok) {
       throw new HttpStatusError(response.status)
     }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Widget de accesos directos, opcion A (botones de color). Los huecos se
+    anaden en ShortcutWidget: cuantos dependen del ancho al que se estire.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_slots"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:background="@drawable/widget_box_a"
+    android:padding="5dp" />

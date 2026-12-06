@@ -43,24 +43,24 @@ export const IG_GUIDES: IgGuide[] = [
     label: 'Inicio',
     iconName: 'home',
     summary:
-      'Tus paradas guardadas, con el reloj y los cortes de tráfico. Toca una para ver cuándo llega cada línea. Sus cuatro botones: la campana abre «Avisarme del próximo bus», las flechas actualizan los tiempos, el lápiz cambia el nombre y la papelera quita la parada.',
-    steps: ['Toca una parada: ves cuándo llega cada línea', 'La campana abre «Avisarme del próximo bus»', 'Elige la línea y te avisa'],
+      'Tus paradas guardadas, con el reloj y tres accesos: tus paradas, los cortes de tráfico y el tipo de día (laborable, sábado o festivo). Toca una parada para ver cuándo llega cada línea; la campana abre «Avisarme del próximo bus». Mantén pulsada una parada para reordenarla.',
+    steps: ['Toca una parada: ves cuándo llega cada línea', 'La campana abre «Avisarme del próximo bus»', 'Elige la línea y empieza el seguimiento'],
   },
   {
     tab: 'buscar',
     label: 'Buscar',
     iconName: 'search',
     summary:
-      'Encuentra una parada por su nombre o su línea, en el mapa o entre las que tienes cerca. Desde su ficha la guardas en Inicio.',
-    steps: ['Escribe una calle o una línea', 'Toca la parada: salen sus tiempos', 'Guárdala y la tendrás en Inicio'],
+      'Encuentra una parada por su nombre o eligiendo una línea, en el mapa (con su recorrido y los autobuses) o entre las que tienes cerca. Desde su ficha la guardas en Inicio.',
+    steps: ['Escribe una calle, o busca por línea', 'Toca la parada: salen sus tiempos', 'Guárdala y la tendrás en Inicio'],
   },
   {
     tab: 'seguimiento',
     label: 'Seguir',
     iconName: 'route',
     summary:
-      'El aviso del próximo bus: los minutos que faltan y por cuántas paradas viene. Sigue avisando aunque cierres la app.',
-    steps: ['Abre Seguir: tu aviso, en marcha', 'El autobús avanza parada a parada', 'Te avisa aunque cierres la app'],
+      'El seguimiento del autobús: los minutos que faltan, por cuántas paradas viene y una notificación con la hora de la última actualización. Sigue funcionando aunque cierres la app, y puedes empezarlo desde el widget de accesos directos.',
+    steps: ['Abre Seguir: tu seguimiento, en marcha', 'El autobús avanza parada a parada', 'La notificación te avisa aunque cierres la app'],
   },
   {
     tab: 'trafico',
@@ -72,11 +72,11 @@ export const IG_GUIDES: IgGuide[] = [
   },
   {
     tab: 'info',
-    label: 'Info',
-    iconName: 'info',
+    label: 'Horarios',
+    iconName: 'timetable',
     summary:
-      'Los horarios publicados por el operador de cada línea, por sentido y tipo de día, con la primera y la última salida señaladas.',
-    steps: ['Abre el selector de línea', 'Elige una: salen sus salidas', 'Primera y última salida, señaladas'],
+      'Los horarios oficiales de cada línea (Ministerio de Transportes), por sentido y tipo de día, con la frecuencia, las tres salidas más próximas encendidas y la primera y la última señaladas.',
+    steps: ['Abre el selector de línea', 'Elige una: salen sus salidas y su frecuencia', 'Las 3 próximas salidas, encendidas'],
   },
 ]
 
@@ -95,11 +95,11 @@ const ARIA: Record<IgTab, string> = {
   buscar:
     'Animación de la pestaña Buscar: se escribe «Gran Vía» en el buscador, aparecen las paradas que coinciden, se toca una, se abre su ficha con los tiempos y se guarda en Inicio.',
   seguimiento:
-    'Animación de la pestaña Seguir: el aviso del próximo bus muestra la línea 4 a 6 minutos; el autobús avanza parada a parada hasta quedar a una, y llega una notificación aunque la app esté cerrada.',
+    'Animación de la pestaña Seguir: el seguimiento muestra la línea 4 a 6 minutos; el autobús avanza parada a parada hasta quedar a una, y llega una notificación con la línea, la dirección, el tiempo, las paradas y la hora de actualización.',
   trafico:
     'Animación de la pestaña Tráfico: aparecen los cortes de tráfico con su fecha y las líneas afectadas resaltadas; al deslizar hacia arriba se ven los cortes programados más adelante.',
   info:
-    'Animación de la pestaña Info: se abre el selector de línea, se elige la línea 4 y aparecen sus horarios de salida de los días laborables, con la primera y la última salida señaladas.',
+    'Animación de la pestaña Horarios: se abre el selector de línea, se elige la línea 4 y aparecen sus salidas de los días laborables con su frecuencia, las tres más próximas encendidas y la primera y la última señaladas.',
 }
 
 /* ------------------------------------------------------------------ *
@@ -125,7 +125,7 @@ const TAB_ICONS: Array<[IgTab, string, string]> = [
   ['buscar', 'search', 'Buscar'],
   ['seguimiento', 'route', 'Seguir'],
   ['trafico', 'warn', 'Tráfico'],
-  ['info', 'info', 'Info'],
+  ['info', 'timetable', 'Horarios'],
 ]
 
 function topbar(title: string, from?: string): string {
@@ -197,7 +197,7 @@ function captions(guide: IgGuide): string {
 function inicioBody(): string {
   return `
     <div class="ig-clock">
-      <strong>08:42</strong><span>Lunes · 2 paradas</span>
+      <strong>08:42</strong><span>Lunes · Laborable · 2 paradas</span>
     </div>
 
     <div class="ig-stop ig-in-a">
@@ -241,7 +241,7 @@ function buscarBody(): string {
     <strong class="ig-h">Buscar parada</strong>
     <div class="ig-seg"><span class="is-on">${icon('search')}Parada</span><span>${icon('map')}Mapa</span><span>${icon('pin')}Cerca</span></div>
     <div class="ig-field ig-bu-field">
-      <span class="ig-ph ig-bu-ph">Ej. Gran Vía, Canalejas…</span>
+      <span class="ig-ph ig-bu-ph">Nombre de la parada o código…</span>
       <span class="ig-typed"><span class="ig-bu-t1">Gra</span><span class="ig-bu-t2">n V</span><span class="ig-bu-t3">ía</span><span class="ig-caret ig-bu-caret"></span></span>
     </div>
     <div class="ig-row ig-bu-r1"><span class="ig-code">222</span><span class="ig-row-name">C/ Gran Vía, 38<span class="ig-chips">${chip('4')}${chip('1')}</span></span>${icon('chevron')}</div>
@@ -282,6 +282,7 @@ function ghostInicio(): string {
 function seguirBody(): string {
   return `
     ${ghostInicio()}
+    <div class="ig-head-card ig-se-head">${icon('route')}<strong>Seguimiento del autobús</strong></div>
     <div class="ig-track ig-se-card">
       <div class="ig-track-head">
         ${chip('4', 'is-lg')}
@@ -308,7 +309,7 @@ function seguirOverlay(): string {
   return `
     <div class="ig-notif ig-se-notif">
       <span class="ig-notif-icon">${icon('bus')}</span>
-      <span class="ig-notif-copy"><strong>Línea 4 · llega en 2 min</strong><span>C/ Gran Vía, 38 · a 1 parada</span></span>
+      <span class="ig-notif-copy"><strong>Línea 4 · Hacia Tejares</strong><span>En 2 min · a 1 parada · Actualizado a las 08:44</span></span>
     </div>
   `
 }
@@ -341,25 +342,27 @@ function traficoBody(): string {
 
 function infoBody(): string {
   const times = ['06:45', '07:05', '07:25', '07:45', '08:05', '08:25', '08:45', '09:05', '…', '22:05', '22:25', '22:45']
+  // Las tres salidas más próximas a la hora de ahora se encienden.
+  const next = new Set([5, 6, 7])
   return `
-    <div class="ig-head-card">${icon('clock')}<strong>Horarios de las líneas</strong></div>
+    <div class="ig-head-card">${icon('timetable')}<strong>Horarios de las líneas</strong></div>
     <div class="ig-select ig-if-select">
       <span class="ig-if-v0">Seleccionar línea</span>
       <span class="ig-if-v1">${chip('4')}Línea 4 · Tejares</span>
       ${icon('chevronDown')}
     </div>
     <div class="ig-sched ig-if-sched">
-      <span class="ig-sched-day">Laborables <i>hoy</i></span>
+      <span class="ig-sched-day">Laborables <i>hoy</i><em>Cada 20 min</em></span>
       <div class="ig-times">
         ${times
           .map((time, index) => {
-            const mark = index === 0 ? ' is-first' : index === times.length - 1 ? ' is-last' : ''
+            const mark = index === 0 ? ' is-first' : index === times.length - 1 ? ' is-last' : next.has(index) ? ' is-next' : ''
             const row = Math.floor(index / 6) + 1
             return `<span class="ig-time ig-if-row${row}${mark}">${time}</span>`
           })
           .join('')}
       </div>
-      <span class="ig-sched-legend"><span class="ig-key is-first"></span>Primera<span class="ig-key is-last"></span>Última</span>
+      <span class="ig-sched-legend"><span class="ig-key is-next"></span>Próximas<span class="ig-key is-first"></span>Primera<span class="ig-key is-last"></span>Última</span>
     </div>
   `
 }
@@ -383,7 +386,7 @@ const SCREENS: Record<IgTab, { title: string, body: () => string, overlay: () =>
   buscar: { title: 'Buscar', body: buscarBody, overlay: buscarOverlay, lit: 'buscar' },
   seguimiento: { title: 'Seguir', body: seguirBody, overlay: seguirOverlay, lit: 'inicio', to: 'seguimiento' },
   trafico: { title: 'Tráfico', body: traficoBody, overlay: () => '', lit: 'inicio', to: 'trafico' },
-  info: { title: 'Info', body: infoBody, overlay: infoOverlay, lit: 'info' },
+  info: { title: 'Horarios', body: infoBody, overlay: infoOverlay, lit: 'info' },
 }
 
 /**

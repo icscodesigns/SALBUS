@@ -5,14 +5,15 @@ import 'leaflet/dist/leaflet.css'
 import './style.css'
 
 import {
-  DEFAULT_MAX_AGE_MS,
   fetchStopArrivals,
   fetchStopsInParallel,
   fetchStopsSequentially,
   estimateBatchDurationMs,
   getClientHealth,
 } from './services/arrivals'
-import { AT_STOP_MINUTES, ROUTE_WINDOW_STOPS } from './services/bus-position'
+import { AT_STOP_MINUTES } from './services/bus-position'
+import { setLineFix } from './services/tracking-live'
+import { loadLineShapes, type LineShape } from './services/traffic-cuts'
 import { loadNetwork, type Network } from './services/network'
 import { checkForUpdate, isNativeAndroid, readInstalledVersion, Updater } from './services/updates'
 import { ARM_MINUTES, matchSlot, MISSING_STREAK, observe } from './services/punctuality'
@@ -35,16 +36,13 @@ import {
   type WantedLayer,
 } from './services/map-layers'
 import {
-  cachedOfficialRoute,
-  fetchOfficialRoute,
   fetchOperatorLines,
   fetchVehiclePositions,
   knownOperatorLineName,
-  POSITIONS_MIN_INTERVAL_MS,
   type VehiclePosition,
 } from './services/operator-live'
 import { checkForNewFeed, loadBestSchedule } from './services/gtfs-feed'
-import { onWidgetStopTap, syncWidgetStops, takeWidgetStop } from './services/widget'
+import { onWidgetShortcutTap, syncWidgetOptions, takeWidgetShortcut, type WidgetShortcut } from './services/widget'
 import {
   cancelNotification,
   ensureNotificationPermission,
@@ -61,7 +59,6 @@ import {
   addMonitorTrace,
   anyMonitorWindowOpen,
   APP_VERSION_CODE,
-  AUTO_CYCLE_MS,
   FRESHNESS,
   TICK_MS,
   TRACKING_INTERVAL_SECONDS,
@@ -89,8 +86,8 @@ import {
   emptyMapsState,
   state,
   clampBusTarget,
+  TRACKING_WARN_OPTIONS,
   trackingBusTarget,
-  TRACKING_WARN_MINUTES,
   markTourSeen,
   MAX_TRACKING_SKIP,
   clampSkip,
@@ -104,10 +101,22 @@ import {
 } from './state'
 import type { NetworkStop, StopFeed } from './types'
 import { patch } from './dom'
-import { initTrafficCuts, refreshTrafficCuts, toggleTrafficCutsPanel } from './traffic-view'
+import { forceTrafficCuts, initTrafficCuts, refreshTrafficCuts, toggleTrafficDisclaimer, trafficCutsInfo } from './traffic-view'
+import { refreshHolidays } from './services/holidays'
+import { choosePickerValue, closePicker, isPickerOpen, openPicker, setPickerQuery } from './picker'
 import { isIgTab } from './infographics'
 import { initStopReorder, isReordering } from './reorder'
-import { esc, infoChips, liveMinutes, readableTextColor } from './ui'
+import { esc, icon as uiIcon, infoChips, liveMinutes, readableTextColor } from './ui'
+import { buildTrack, fitsTrack, type Track } from './services/bus-geo'
+import {
+  askRefreshChange,
+  refreshDefinition,
+  refreshIntervalMs,
+  resetRefreshIntervals,
+  setRefreshInterval,
+  settleRefreshChange,
+  type RefreshId,
+} from './services/refresh-config'
 import {
   describeArrival,
   describeStopsAway,
@@ -116,6 +125,7 @@ import {
   renderApp,
   stopName,
   TOUR_STEPS,
+  toggleScheduleDisclaimer,
   trackingDirectionOptions,
   trackingArrival,
   trackingStopsAway,
@@ -275,6 +285,8 @@ interface BusTrackingPlugin {
     monitors: MonitorJobPayload[]
     intervalSeconds: number
     vibrateOnApproach: boolean
+    /** Minutos antes de la llegada a los que vibra. */
+    warnMinutes: number
     /** Autobuses que hay que ver pasar antes de cerrar cada aviso (1 a 3). */
     busTarget: number
   }): Promise<void>
@@ -629,14 +641,17 @@ async function bootstrap(): Promise<void> {
   void refreshScheduleFeed()
 
   void setupPermissions()
-  // Si la app se ha abierto pulsando una parada del widget, su hoja del aviso
-  // sale ahora: la red ya esta cargada y hay lineas que ofrecer.
+  // Si la app se ha abierto tocando un acceso del widget, el seguimiento
+  // empieza ahora: la red ya esta cargada.
   void checkWidgetTap()
-  void onWidgetStopTap(() => void checkWidgetTap())
+  void onWidgetShortcutTap(() => void checkWidgetTap())
   void purgeCompletedAlerts()
   await restoreTrackingService()
 
   window.setInterval(tick, TICK_MS)
+  // Las paradas sin dato ofrecen el horario precargado mientras no hay red.
+  window.addEventListener('offline', () => render())
+  window.addEventListener('online', () => render())
   document.addEventListener('visibilitychange', () => {
     // Al perder la pantalla el recorrido deja de dibujarse, asi que el servicio
     // vuelve a parar la busqueda en cuanto encuentra el autobus. Es la mitad
@@ -644,6 +659,7 @@ async function bootstrap(): Promise<void> {
     void syncRouteWatch()
     // Autobuses en directo: se paran al ocultar la app y vuelven al mostrarla.
     syncLiveBuses()
+    syncTrackingLive()
 
     if (document.visibilityState !== 'visible') {
       // No hay nada mas que parar: el aviso tiene que seguir vivo justamente
@@ -1182,75 +1198,91 @@ function dropStaleFavourites(): void {
  * ------------------------------------------------------------------ */
 
 /**
- * Baja al widget los nombres de las paradas guardadas.
+ * Baja al widget las paradas guardadas, con sus líneas y sentidos.
  *
- * Se llama cada vez que esa lista cambia —al guardar, al quitar y al renombrar—
- * porque el widget no tiene refresco propio: ensena lo ultimo que se le dejo.
- * El nombre que se manda es el MISMO que se lee en Inicio, alias incluido; un
- * widget que llamara a la parada de otra forma que la app se leeria como una
- * parada distinta.
+ * Se llama cada vez que esa lista cambia —al guardar, al quitar, al renombrar y
+ * al reordenar— y al arrancar con la red cargada: el selector del widget solo
+ * ofrece lo último que se le dejó. El nombre es el MISMO que se lee en Inicio,
+ * alias incluido.
  */
 function refreshWidget(): void {
-  void syncWidgetStops(
+  if (!state.network) {
+    return
+  }
+
+  void syncWidgetOptions(
     state.favourites.map((favourite) => ({
-      stopId: favourite.stopId,
+      id: favourite.stopId,
       label: favouriteLabel(favourite.stopId, stopName(favourite.stopId)),
+      lines: (state.network?.getLinesForStop(favourite.stopId) ?? []).map((line) => ({
+        id: line.lineId,
+        color: line.color,
+        directions: trackingDirectionOptions(favourite.stopId, line.lineId).map((direction) => ({
+          key: direction.key,
+          destination: direction.circular ? 'Circular' : direction.destination.replace(/\s*\(\d+\)\s*$/, ''),
+        })),
+      })),
     })),
   )
 }
 
 /**
- * Parada pulsada en el widget que todavia no se ha podido abrir.
- *
- * El toque puede llegar con la app arrancando, y la hoja del aviso necesita la
- * red oficial para ofrecer lineas: hasta que la red esta, la parada espera aqui.
+ * Acceso del widget tocado que todavía no se ha podido atender: el toque puede
+ * llegar con la app arrancando, y el seguimiento necesita la red oficial.
  */
-let pendingWidgetStopId: string | null = null
+let pendingWidgetShortcut: WidgetShortcut | null = null
 
 /** Recoge el toque en el widget, si lo hay, y lo atiende. */
 async function checkWidgetTap(): Promise<void> {
-  const stopId = await takeWidgetStop()
+  const shortcut = await takeWidgetShortcut()
 
-  if (stopId) {
-    pendingWidgetStopId = stopId
+  if (shortcut) {
+    pendingWidgetShortcut = shortcut
   }
 
-  await openWidgetStop()
+  await openWidgetShortcut()
 }
 
 /**
- * Abre la hoja de "Avisarme del proximo bus" de la parada pulsada en el widget.
- *
- * Es la misma hoja que sale desde la app —incluida la pregunta de cual se
- * sustituye cuando ya no caben mas avisos— y no una pantalla aparte: el widget
- * es un atajo a una funcion que ya existe, y dos versiones de la misma ventana
- * acabarian ofreciendo cosas distintas.
+ * Atiende un acceso directo del widget: empieza a seguir ese autobús (con la
+ * notificación, como desde la app), sustituyendo al que hubiera, y lleva a la
+ * pestaña Seguir.
  */
-async function openWidgetStop(): Promise<void> {
-  const stopId = pendingWidgetStopId
-  if (!stopId) {
+async function openWidgetShortcut(): Promise<void> {
+  const shortcut = pendingWidgetShortcut
+  if (!shortcut) {
     return
   }
 
-  // Sin red no hay lineas que ofrecer. La parada se queda esperando y el
-  // arranque vuelve a pasar por aqui en cuanto la red esta cargada.
+  // Sin red no hay línea que seguir: el arranque vuelve a pasar por aquí.
   if (!state.ready || !state.network) {
     return
   }
 
-  pendingWidgetStopId = null
+  pendingWidgetShortcut = null
 
-  if (!state.network.stopById.has(stopId)) {
+  if (!state.network.stopById.has(shortcut.stopId)) {
     showToast('Esa parada ya no existe en la red de líneas', 'error')
     return
   }
 
-  if (state.tab !== 'inicio') {
-    await goToTab('inicio')
+  const servesStop = state.network.getLinesForStop(shortcut.stopId)
+    .some((line) => line.lineId === shortcut.lineId)
+  if (!servesStop) {
+    showToast(`La línea ${shortcut.lineId} ya no pasa por esa parada`, 'error')
+    return
   }
 
-  // Si ya hay un aviso, el nuevo lo sustituirá al confirmar.
-  openPickLine(stopId, 'tracking')
+  state.sheet = null
+  await createTracking(shortcut.stopId, shortcut.lineId, shortcut.directionKey || undefined)
+
+  if (state.tab !== 'seguimiento') {
+    await goToTab('seguimiento')
+  } else {
+    render()
+  }
+
+  showToast(`Siguiendo la línea ${shortcut.lineId} en ${stopName(shortcut.stopId)}`, 'success')
 }
 
 /* ------------------------------------------------------------------ *
@@ -1337,57 +1369,10 @@ function buildRefreshPlan(): RefreshEntry[] {
     }
   }
 
-  // 1 bis. Y sus paradas ANTERIORES: por dónde viene el autobús.
-  //
-  // La ventana es SIEMPRE la misma —las ocho paradas anteriores a la tuya— y es
-  // la misma que dibuja la pestaña Seguir. Lo que cambia según quién mire es
-  // hasta dónde hay que llegar dentro de ella:
-  //
-  //  - Con la pestaña Seguir delante se recorre ENTERA, porque se dibuja parada
-  //    a parada y hay que poder verlas todas.
-  //  - Fuera de ella (otra pestaña, o la app en segundo plano) lo único que
-  //    hace falta es el "a N paradas" de la notificación: se va de tu parada
-  //    hacia atrás y se PARA en la primera que tenga el autobús encima. Las de
-  //    más atrás ya no cambian la respuesta, así que no se piden.
-  //
-  // La diferencia no es cosmética: la ventana entera son ocho paradas por ciclo
-  // contra una fuente que admite una petición cada dos segundos. Antes esto se
-  // acotaba a ojo —por los minutos que faltaban— y se quedaba corto justo
-  // cuando el autobús venía de lejos, que es cuando el recorrido salía en
-  // blanco y el aviso no sabía decir por dónde venía.
-  const watchingRoute = isWatchingRoute()
-
-
-  for (const job of state.trackings) {
-    // Con el servicio nativo vivo, el rastreo es suyo: hacerlo también aquí
-    // sería el doble de peticiones y dos recuentos capaces de discrepar.
-    // Y mientras se mide la puntualidad no se rastrea nada: esa cola es de la
-    // parada que se está midiendo, y el aviso sigue dando la hora igual.
-    if (!job.active || !job.directionKey || trackingServiceActive || measuring) {
-      continue
-    }
-
-    const window = state.network?.getDirectionWindow(
-      job.directionKey,
-      job.stopId,
-      ROUTE_WINDOW_STOPS + 1,
-    ) ?? []
-
-    // De la parada propia hacia atrás: las más cercanas son las que primero
-    // delatan al autobús, y son las que antes conviene tener frescas.
-    const scanned = window.slice(0, Math.max(0, window.length - 1)).reverse()
-
-    for (const stop of scanned) {
-      add(
-        stop.stopId,
-        watchingRoute ? FRESHNESS.routeVisible : FRESHNESS.routeBackground,
-        'normal',
-        // Solo fuera de la pestaña se corta la búsqueda al encontrar el
-        // autobús: con el recorrido dibujado hacen falta las ocho.
-        watchingRoute ? undefined : { jobId: job.id, lineId: job.lineId },
-      )
-    }
-  }
+  // 1 bis. Ya NO se consultan las paradas anteriores para saber por dónde viene
+  // el autobús: eran ocho consultas por vuelta. El panel de Seguir lo sabe por
+  // la posición GPS del autobús (`pollTrackingLive`), una consulta por línea.
+  void measuring
 
   // 2. Controles de puntualidad dentro de su franja horaria. Con un autobús ya
   // entrando se aprieta el ritmo: es el momento en que se decide si ha pasado.
@@ -1626,14 +1611,14 @@ function tick(): void {
 
   // Con el servicio nativo midiendo, los pasos aparecen en la pantalla de
   // puntualidad al ritmo al que él los detecta, no solo al reabrir la app.
-  if (measuring && nativeMonitorIds.size > 0 && Date.now() - lastDrainAt >= AUTO_CYCLE_MS) {
+  if (measuring && nativeMonitorIds.size > 0 && Date.now() - lastDrainAt >= refreshIntervalMs('arrivalsCycle')) {
     lastDrainAt = Date.now()
     void drainNativePasses()
   }
 
   // Quien apaga la ubicación con la app abierta no genera ningún evento: se
   // vuelve a mirar de vez en cuando mientras Inicio está delante.
-  if (state.tab === 'inicio' && Date.now() - homeCheckedAt >= HOME_RECHECK_MS) {
+  if (state.tab === 'inicio' && Date.now() - homeCheckedAt >= refreshIntervalMs('homeLocation')) {
     void syncHomeLocation()
   }
 
@@ -1641,7 +1626,7 @@ function tick(): void {
     return
   }
 
-  if (Date.now() - lastAutoCycleAt < AUTO_CYCLE_MS) {
+  if (Date.now() - lastAutoCycleAt < refreshIntervalMs('arrivalsCycle')) {
     return
   }
 
@@ -1757,7 +1742,7 @@ async function refreshVisible(source: 'auto' | 'manual'): Promise<void> {
       fetchStopsInParallel(
         direct.map((entry) => entry.stopId),
         {
-          maxAgeMs: source === 'manual' ? 0 : DEFAULT_MAX_AGE_MS,
+          maxAgeMs: source === 'manual' ? 0 : refreshIntervalMs('arrivalsMaxAge'),
           // Cada parada con la suya, no una para todo el lote: entre diez
           // paradas guardadas puede ir la que alguien tiene abierta, y esa
           // tiene ficha y hueco reservados para no hacer cola.
@@ -1769,7 +1754,7 @@ async function refreshVisible(source: 'auto' | 'manual'): Promise<void> {
       fetchStopsSequentially(
         scanned.map((entry) => entry.stopId),
         {
-          maxAgeMs: source === 'manual' ? 0 : DEFAULT_MAX_AGE_MS,
+          maxAgeMs: source === 'manual' ? 0 : refreshIntervalMs('arrivalsMaxAge'),
           priorityOf: (stopId) => byStop.get(stopId)?.priority ?? 'normal',
           shouldStop: () => refreshCycle !== cycle,
           shouldSkip: (stopId) => {
@@ -1904,7 +1889,7 @@ async function syncTrackingService(): Promise<void> {
         stopId: job.stopId,
         stopName: job.stopName,
         lineId: job.lineId,
-        destination: describeArrival(job.stopId, job.lineId),
+        destination: trackingDestination(job),
         busesSeen: job.busesSeen,
         // Paradas anteriores del recorrido, de la más cercana a la más lejana.
         // El servicio las recorre en ese orden y para en la primera que tenga
@@ -1923,6 +1908,7 @@ async function syncTrackingService(): Promise<void> {
       })),
       intervalSeconds: TRACKING_INTERVAL_SECONDS,
       vibrateOnApproach: state.settings.vibrateOnApproach,
+      warnMinutes: state.settings.warnMinutes,
       busTarget: trackingBusTarget(),
     })
 
@@ -1960,21 +1946,10 @@ async function syncTrackingService(): Promise<void> {
  * recorrerla. Vacía cuando el aviso no tiene sentido resuelto, y entonces el
  * servicio se limita a contar minutos, como siempre.
  */
-function trackingRouteStops(job: TrackingJob): string[] {
-  if (!job.directionKey || !state.network) {
-    return []
-  }
-
-  const window = state.network.getDirectionWindow(
-    job.directionKey,
-    job.stopId,
-    ROUTE_WINDOW_STOPS + 1,
-  )
-
-  return window
-    .slice(0, -1)
-    .reverse()
-    .map((stop) => stop.stopId)
+function trackingRouteStops(_job: TrackingJob): string[] {
+  // Rastreo por paradas desactivado: el servicio nativo se limita a contar
+  // minutos y la posición del autobús la sigue la app (`pollTrackingLive`).
+  return []
 }
 
 /**
@@ -2659,7 +2634,7 @@ function evaluateTrackingJob(job: TrackingJob, feed: StopFeed): void {
   // Vibración de los 3 minutos. Con el servicio nativo vivo la da él, que
   // también funciona con la app en segundo plano; esto es el respaldo para
   // cuando no lo hay (navegador, o servicio no disponible).
-  if (!job.warnedAt3 && followedMinutes !== null && followedMinutes <= TRACKING_WARN_MINUTES) {
+  if (!job.warnedAt3 && followedMinutes !== null && followedMinutes <= state.settings.warnMinutes) {
     job.warnedAt3 = true
     if (!trackingServiceActive) {
       vibrateShort()
@@ -2677,7 +2652,7 @@ function evaluateTrackingJob(job: TrackingJob, feed: StopFeed): void {
     void showTrackingNotification({
       id: notificationId(job.id),
       lineId: job.skip > 0 ? `${job.lineId} · ${job.skip + 1}º bus` : job.lineId,
-      destination: describeArrival(job.stopId, job.lineId),
+      destination: trackingDestination(job),
       minutes: followedMinutes,
       arriving: followed !== null && (followed.status === 'arriving' || (followedMinutes ?? 1) <= 0),
       updatedAt: new Date(feed.fetchedAt),
@@ -3166,6 +3141,27 @@ if (import.meta.env.DEV) {
   }
 }
 
+/** «Hacia Puente Ladrillo»: el sentido del aviso, para la notificación. */
+function trackingDestination(job: TrackingJob): string {
+  const direction = job.directionKey ? state.network?.directionByKey.get(job.directionKey) : undefined
+  return direction ? `Hacia ${direction.destination}` : describeArrival(job.stopId, job.lineId)
+}
+
+function leaveSheets(before: HTMLElement[]): void {
+  const gone = before.filter((node) => !node.isConnected)
+  if (gone.length === 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return
+  }
+  for (const node of gone) {
+    node.classList.add('is-leaving')
+    node.setAttribute('aria-hidden', 'true')
+    node.removeAttribute('data-action')
+    node.querySelectorAll('[data-action]').forEach((child) => child.removeAttribute('data-action'))
+    document.body.appendChild(node)
+  }
+  window.setTimeout(() => gone.forEach((node) => node.remove()), 220)
+}
+
 function paint(): void {
   // Con una parada en el aire (reordenando) el patch pisaría su `style`: se
   // retoma al soltar.
@@ -3177,12 +3173,70 @@ function paint(): void {
   // abierto (el elemento sobre el que el sistema lo había desplegado dejaba de
   // existir), además de perder foco, cursor y desplazamiento.
   applyTheme()
+  // Las hojas inferiores (desplegables, avisos…) se van con una salida suave:
+  // si el repintado las quita, se vuelven a colgar un instante fuera de la app
+  // con la animación de salida y luego se retiran.
+  const sheets = Array.from(appRoot.querySelectorAll<HTMLElement>('.sheet, .sheet-backdrop'))
   patch(appRoot, renderApp())
+  leaveSheets(sheets)
   syncMap()
   // Solo hace algo cuando la pestaña experimental está abierta; en cualquier
   // otra pantalla se limita a soltar el mapa si quedaba alguno.
   syncMapsMap()
+  syncTrackingLive()
   applyPendingScroll()
+}
+
+/* ---- Seguimiento por posición ---- *
+ *
+ * Con un aviso activo y la app a la vista (Inicio o Seguir), se pide la
+ * posición de los autobuses de su línea cada «Autobús seguido» de Ajustes ›
+ * Frecuencias. El panel identifica entre ellos el que viene a tu parada.
+ */
+let trackingLiveLines = ''
+let trackingLiveTimer: number | null = null
+
+function trackingLiveWanted(): string {
+  if (document.visibilityState !== 'visible' || (state.tab !== 'seguimiento' && state.tab !== 'inicio')) {
+    return ''
+  }
+  const lines = new Set(state.trackings.filter((job) => job.active && job.directionKey).map((job) => job.lineId))
+  return Array.from(lines).sort().join(',')
+}
+
+function syncTrackingLive(): void {
+  const lines = trackingLiveWanted()
+  if (lines === trackingLiveLines) {
+    return
+  }
+  trackingLiveLines = lines
+  if (trackingLiveTimer !== null) {
+    window.clearTimeout(trackingLiveTimer)
+    trackingLiveTimer = null
+  }
+  if (lines) {
+    void pollTrackingLive(lines)
+  }
+}
+
+async function pollTrackingLive(lines: string): Promise<void> {
+  trackingLiveTimer = null
+  for (const lineId of lines.split(',')) {
+    try {
+      const vehicles = await fetchVehiclePositions(lineId, refreshIntervalMs('trackingBuses'))
+      setLineFix(lineId, vehicles)
+    } catch (error) {
+      log('warn', 'seguimiento', `Sin posiciones de la línea ${lineId}: ${errorMessage(error)}`)
+    }
+  }
+  // Mientras tanto se pudo cerrar el aviso, cambiar de pestaña u ocultar la app.
+  if (lines !== trackingLiveLines) {
+    return
+  }
+  render()
+  trackingLiveTimer = window.setTimeout(() => {
+    void pollTrackingLive(lines)
+  }, refreshIntervalMs('trackingBuses'))
 }
 
 /**
@@ -3242,6 +3296,11 @@ appRoot.addEventListener('click', (event) => {
 
 // Escape cierra la hoja inferior abierta (aviso legal, avisos de parada…).
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && isPickerOpen()) {
+    closePicker()
+    render()
+    return
+  }
   if (event.key === 'Escape' && state.sheet) {
     state.sheet = null
     render()
@@ -3256,6 +3315,12 @@ appRoot.addEventListener('input', (event) => {
 
   if (target.id === 'stop-query') {
     state.search.query = target.value
+    render()
+  }
+
+  // Buscador de la hoja de un desplegable.
+  if (target.id === 'picker-query') {
+    setPickerQuery(target.value)
     render()
   }
 
@@ -3316,6 +3381,16 @@ appRoot.addEventListener('change', (event) => {
     render()
   }
 
+  if (action === 'pick-warn-minutes') {
+    const minutes = Number(target.value)
+    if ((TRACKING_WARN_OPTIONS as readonly number[]).includes(minutes)) {
+      state.settings.warnMinutes = minutes
+      persistSettings()
+      void syncTrackingService()
+      render()
+    }
+  }
+
   if (action === 'draft-line') {
     state.draft.lineId = target.value
     const stopId = target.dataset.stop ?? ''
@@ -3326,10 +3401,27 @@ appRoot.addEventListener('change', (event) => {
 
   if (action === 'draft-direction') {
     state.draft.directionKey = target.value
+    render()
+  }
+
+  if (action === 'refresh-change') {
+    const id = target.dataset.refresh as RefreshId | undefined
+    const value = Number(target.value)
+    if (id && Number.isFinite(value) && value !== refreshIntervalMs(id)) {
+      if (value === refreshDefinition(id).recommended) {
+        setRefreshInterval(id, value)
+        showToast('Vuelve al valor recomendado', 'success')
+      } else {
+        // Se cambia solo tras confirmar en la ventana de aviso.
+        askRefreshChange(id, value)
+      }
+    }
+    render()
   }
 
   if (action === 'draft-skip') {
     state.draft.skip = target.value === '1' ? 1 : 0
+    render()
   }
 
   if (action === 'info-line') {
@@ -3355,6 +3447,24 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
   const stopId = element.dataset.stop ?? ''
 
   switch (action) {
+    // Desplegables propios (src/picker.ts).
+    case 'picker-open':
+      openPicker(element.dataset.picker ?? '')
+      render()
+      return
+
+    case 'picker-close':
+      closePicker()
+      render()
+      return
+
+    case 'picker-choose':
+      // El `change` del <select> oculto hace el resto (y repinta).
+      if (!choosePickerValue(appRoot, element.dataset.picker ?? '', element.dataset.value ?? '')) {
+        render()
+      }
+      return
+
     case 'tab': {
       const tab = element.dataset.tab as TabId | undefined
       if (tab) {
@@ -3382,6 +3492,30 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
     case 'check-schedule-feed':
       await refreshScheduleFeed(true)
       return
+
+    // Ajustes › Datos: descargar ya los cortes de tráfico.
+    case 'force-traffic': {
+      const pending = forceTrafficCuts()
+      render()
+      await pending
+      showToast(trafficCutsInfo().failed ? 'No se han podido descargar los cortes de tráfico' : 'Cortes de tráfico actualizados', trafficCutsInfo().failed ? 'error' : 'info')
+      render()
+      return
+    }
+
+    // Ajustes › Datos: consultar los festivos.
+    case 'refresh-holidays': {
+      const pending = refreshHolidays()
+      render()
+      try {
+        const added = await pending
+        showToast(added > 0 ? `Festivos actualizados: ${added} nuevos` : 'Festivos al día', 'info')
+      } catch {
+        showToast('No se han podido consultar los festivos', 'error')
+      }
+      render()
+      return
+    }
 
     case 'dismiss-update':
       // Una actualizacion obligatoria no se puede posponer.
@@ -3428,6 +3562,18 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
       return
     }
 
+    case 'search-stop-by': {
+      const by = element.dataset.by === 'linea' ? 'linea' : 'parada'
+      if (state.search.stopBy !== by) {
+        state.search.stopBy = by
+        render()
+        if (by === 'parada') {
+          window.setTimeout(() => document.querySelector<HTMLInputElement>('#stop-query')?.focus(), 60)
+        }
+      }
+      return
+    }
+
     case 'toggle-line-filter':
       state.search.lineFilterOpen = !(state.search.lineFilterOpen || Boolean(state.search.lineId))
       render()
@@ -3455,6 +3601,23 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
       state.search.mapExpanded = false
       render()
       return
+
+    // Buscar › Mapa: el rótulo (o la ✕) del mapa a pantalla completa lo cierra
+    // con una animación corta y vuelve al primer paso, la elección de línea.
+    case 'map-back': {
+      const shell = document.querySelector<HTMLElement>('.map-shell.is-expanded')
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      if (shell && !reduce) {
+        shell.classList.add('is-closing')
+        await new Promise((resolve) => window.setTimeout(resolve, 200))
+      }
+      state.search.mapExpanded = false
+      state.search.directionKey = ''
+      state.search.lineId = ''
+      state.search.selectedStopId = null
+      render()
+      return
+    }
 
     // Desde el globo del mapa. El mapa se queda como esta: la ficha se abre
     // por encima, asi que no hay que salir de la pantalla completa para verla.
@@ -3656,9 +3819,14 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
       return
     }
 
-    case 'toggle-traffic-cuts':
-      // Panel de cortes de Inicio: su estado vive en traffic-view y sobrevive al repintado.
-      toggleTrafficCutsPanel()
+    case 'toggle-schedule-disclaimer':
+      toggleScheduleDisclaimer()
+      render()
+      return
+
+    case 'toggle-traffic-disclaimer':
+      // Aviso del pie de Tráfico: su estado vive en traffic-view y sobrevive al repintado.
+      toggleTrafficDisclaimer()
       render()
       return
 
@@ -3694,6 +3862,26 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
           : [...state.settingsOpen, panel]
         render()
       }
+      return
+    }
+
+    case 'refresh-confirm': {
+      settleRefreshChange(true)
+      showToast('Frecuencia cambiada', 'info')
+      render()
+      return
+    }
+
+    case 'refresh-cancel': {
+      settleRefreshChange(false)
+      render()
+      return
+    }
+
+    case 'refresh-reset': {
+      resetRefreshIntervals()
+      showToast('Frecuencias recomendadas restablecidas', 'success')
+      render()
       return
     }
 
@@ -3739,6 +3927,24 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
         showToast(errorMessage(error), 'error')
       }
       return
+
+    case 'hero-stops':
+      // La casilla de paradas del panel de Inicio baja hasta «Mis paradas».
+      scrollPending = 'mis-paradas'
+      render()
+      return
+
+    case 'map-fit-route': {
+      // Vuelve al encuadre del recorrido entero, el mismo con el que se abre.
+      const direction = state.network?.directionByKey.get(state.search.directionKey)
+      const points = (direction?.stops ?? [])
+        .filter((stop) => Number.isFinite(stop.lat) && Number.isFinite(stop.lon))
+        .map((stop) => [stop.lat, stop.lon] as [number, number])
+      if (map && points.length > 0) {
+        map.flyToBounds(points, { padding: [34, 34], maxZoom: 16, duration: 0.6 })
+      }
+      return
+    }
 
     case 'locate':
       // "Ya está activada, buscar paradas": se vuelve a preguntar al sistema
@@ -4171,8 +4377,20 @@ function syncMap(): void {
   if (!map || map.getContainer() !== container) {
     stopLiveBuses()
     map?.remove()
-    map = L.map(container, { zoomControl: false, attributionControl: true })
-    L.control.zoom({ position: 'bottomleft' }).addTo(map)
+    // Fluidez: el lienzo de los trazados en canvas (un solo nodo en vez de un
+    // SVG por recorrido), inercia corta al soltar el dedo y el zoom con la
+    // rueda/pellizco de medio en medio nivel.
+    map = L.map(container, {
+      zoomControl: false,
+      attributionControl: true,
+      preferCanvas: true,
+      zoomSnap: 0.5,
+      inertiaDeceleration: 2600,
+      wheelPxPerZoomLevel: 90,
+    })
+    L.control.zoom({ position: 'bottomleft', zoomInTitle: 'Acercar', zoomOutTitle: 'Alejar' }).addTo(map)
+    container.setAttribute('role', 'region')
+    container.setAttribute('aria-label', 'Mapa del recorrido. Usa las flechas para moverlo y + o − para acercar o alejar.')
     // El prefijo por defecto de Leaflet enlaza sin target: se reescribe para que el enlace
     // salga de la app y no la sustituya dentro del WebView.
     map.attributionControl.setPrefix(
@@ -4188,6 +4406,10 @@ function syncMap(): void {
     })
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
+      // Las teselas se piden al terminar el gesto, no en cada fotograma del
+      // zoom, y se guarda un margen alrededor para que arrastrar no enseñe gris.
+      updateWhenZooming: false,
+      keepBuffer: 4,
       attribution:
         '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
     }).addTo(map)
@@ -4370,12 +4592,16 @@ let liveLine: string | null = null
 /** Sube con cada arranque o parada: una respuesta de una tanda vieja se descarta. */
 let liveGeneration = 0
 /** Lineas cuyo recorrido oficial ya se ha pedido en esta sesion. */
-const officialRouteRequested = new Set<string>()
 
 /** Deberian verse ahora los autobuses en directo? */
 function liveBusesWanted(): boolean {
+  // Solo en Buscar › Mapa y con línea Y sentido elegidos: es la única pantalla
+  // que enseña un recorrido concreto, y sin sentido no se sabe qué autobuses
+  // pintar (la fuente no lo dice; se deduce con `fitsTrack`).
   return (
-    state.settings.advancedFeatures &&
+    state.tab === 'buscar' &&
+    state.search.mode === 'mapa' &&
+    Boolean(state.search.directionKey) &&
     map !== null &&
     liveLayer !== null &&
     document.visibilityState === 'visible'
@@ -4384,11 +4610,26 @@ function liveBusesWanted(): boolean {
 
 /** Linea por la que filtrar: la del recorrido o la elegida; '' = todas. */
 function liveLineFilter(): string {
-  if (state.search.mode === 'cerca') {
-    return ''
-  }
+  // La tanda cambia también con el sentido: los autobuses se filtran por él.
   const direction = state.network?.directionByKey.get(state.search.directionKey)
-  return direction?.key.split('|')[0] ?? state.search.lineId ?? ''
+  return direction?.key ?? ''
+}
+
+/** Recorrido (paradas en orden) de cada sentido, preparado para proyectar autobuses. */
+const directionTracks = new Map<string, Track>()
+
+function trackForDirection(directionKey: string): Track | null {
+  const cached = directionTracks.get(directionKey)
+  if (cached) {
+    return cached
+  }
+  const direction = state.network?.directionByKey.get(directionKey)
+  if (!direction || direction.stops.length < 2) {
+    return null
+  }
+  const track = buildTrack(direction.stops)
+  directionTracks.set(directionKey, track)
+  return track
 }
 
 /** Arranca, reorienta o para el refresco segun el estado actual. */
@@ -4432,10 +4673,11 @@ async function pollLiveBuses(generation: number): Promise<void> {
     return
   }
 
-  const line = liveLine
+  const directionKey = liveLine
+  const lineId = directionKey.split('|')[0] ?? ''
   // El catalogo trae el nombre oficial del globo; se pide una vez al dia.
   const [vehicles] = await Promise.all([
-    fetchVehiclePositions(line || undefined),
+    fetchVehiclePositions(lineId || undefined, refreshIntervalMs('mapBuses')),
     fetchOperatorLines(),
   ])
 
@@ -4444,8 +4686,10 @@ async function pollLiveBuses(generation: number): Promise<void> {
     return
   }
 
-  paintLiveBuses(vehicles)
-  liveTimer = window.setTimeout(() => void pollLiveBuses(generation), POSITIONS_MIN_INTERVAL_MS)
+  // Solo los que van por este recorrido y en este sentido.
+  const track = trackForDirection(directionKey)
+  paintLiveBuses(track ? vehicles.filter((vehicle) => fitsTrack(track, vehicle)) : vehicles)
+  liveTimer = window.setTimeout(() => void pollLiveBuses(generation), refreshIntervalMs('mapBuses'))
 }
 
 /** Lleva la capa a la lista nueva: mueve los que siguen, quita los que no. */
@@ -4462,13 +4706,20 @@ function paintLiveBuses(vehicles: VehiclePosition[]): void {
     const existing = liveMarkers.get(vehicle.vehicleId)
 
     if (existing) {
-      existing.setLatLng([vehicle.lat, vehicle.lon])
+      // Se desliza hasta su sitio nuevo en vez de saltar.
+      glideMarker(existing, [vehicle.lat, vehicle.lon])
       existing.setIcon(icon)
       existing.setPopupContent(popup)
       continue
     }
 
-    const marker = L.marker([vehicle.lat, vehicle.lon], { icon, keyboard: false, zIndexOffset: 2000 })
+    const marker = L.marker([vehicle.lat, vehicle.lon], {
+      icon,
+      keyboard: true,
+      zIndexOffset: 2000,
+      title: `Autobús de la línea ${vehicle.lineId}`,
+      alt: `Autobús de la línea ${vehicle.lineId}`,
+    })
     marker.bindPopup(popup, {
       className: 'map-popup',
       closeButton: true,
@@ -4484,8 +4735,52 @@ function paintLiveBuses(vehicles: VehiclePosition[]): void {
     if (!seen.has(vehicleId)) {
       liveLayer.removeLayer(marker)
       liveMarkers.delete(vehicleId)
+      glides.delete(marker)
     }
   }
+}
+
+/** Animaciones de desplazamiento en curso, por marcador. */
+const glides = new Map<L.Marker, number>()
+
+/** Duración del desplazamiento de un autobús entre dos lecturas. */
+const GLIDE_MS = 1600
+
+/**
+ * Lleva el marcador a su posición nueva con un desplazamiento suave (curva
+ * ease-in-out). Un salto de más de 1,5 km no se anima —sería un autobús
+ * cruzando la ciudad en un segundo— y con «reducir movimiento» tampoco.
+ */
+function glideMarker(marker: L.Marker, target: [number, number]): void {
+  const from = marker.getLatLng()
+  const pending = glides.get(marker)
+  if (pending !== undefined) {
+    window.cancelAnimationFrame(pending)
+    glides.delete(marker)
+  }
+
+  const far = from.distanceTo(target) > 1500
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (far || reduce || (from.lat === target[0] && from.lng === target[1])) {
+    marker.setLatLng(target)
+    return
+  }
+
+  const start = performance.now()
+  const step = (now: number) => {
+    const t = Math.min(1, (now - start) / GLIDE_MS)
+    const eased = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2
+    marker.setLatLng([
+      from.lat + (target[0] - from.lat) * eased,
+      from.lng + (target[1] - from.lng) * eased,
+    ])
+    if (t < 1) {
+      glides.set(marker, window.requestAnimationFrame(step))
+    } else {
+      glides.delete(marker)
+    }
+  }
+  glides.set(marker, window.requestAnimationFrame(step))
 }
 
 /** Autobus en el mapa: numero de linea en su color y una flecha hacia donde va. */
@@ -4495,14 +4790,17 @@ function buildBusIcon(vehicle: VehiclePosition): L.DivIcon {
     ? ''
     : `<span class="map-bus-heading" style="transform:rotate(${Math.round(vehicle.bearing)}deg)"><span class="map-bus-arrow"></span></span>`
 
+  // Forma de autobús (la del logo) en el color de la línea, con su número en
+  // una pastilla y la flecha del rumbo: nada que ver con las paradas, que son
+  // círculos blancos con borde de color.
   return L.divIcon({
     className: '',
-    html: `<span class="map-bus" style="--bus:${esc(color)};--bus-text:${esc(readableTextColor(color))}">${arrow}<span class="map-bus-line">${esc(
-      vehicle.lineId,
-    )}</span></span>`,
-    iconSize: [30, 30],
-    iconAnchor: [15, 15],
-    popupAnchor: [0, -16],
+    html: `<span class="map-bus" style="--bus:${esc(color)};--bus-text:${esc(readableTextColor(color))}">${arrow}<span class="map-bus-body">${uiIcon(
+      'bus',
+    )}</span><span class="map-bus-line">${esc(vehicle.lineId)}</span></span>`,
+    iconSize: [40, 40],
+    iconAnchor: [20, 20],
+    popupAnchor: [0, -22],
   })
 }
 
@@ -4526,35 +4824,39 @@ function buildBusPopup(vehicle: VehiclePosition): string {
 }
 
 /**
- * Trazado oficial de una linea, ya en memoria, o `null`.
+ * Trazado de un sentido según el GTFS (`public/data/line-shapes.json`), o
+ * `null` mientras se carga o si ese sentido no lo trae.
  *
- * Con el ajuste encendido, la primera vez lo pide y, cuando llega, repinta el
- * recorrido. Si no llega nunca se queda el trazado de siempre.
+ * Es el trazado de siempre: va con la app, no depende de la web del operador
+ * y sigue las calles de verdad. La primera vez se carga y, cuando llega, se
+ * repinta el recorrido; mientras tanto se unen las paradas.
  */
-function officialRoutePath(lineId: string): Array<[number, number]> | null {
-  if (!state.settings.advancedFeatures || !lineId) {
+let gtfsShapes: LineShape[] | null = null
+let gtfsShapesLoading = false
+
+function gtfsRoutePath(directionKey: string): Array<[number, number]> | null {
+  if (!directionKey) {
     return null
   }
-
-  const cached = cachedOfficialRoute(lineId)
-  if (cached !== undefined) {
-    return cached?.path ?? null
+  if (gtfsShapes) {
+    return gtfsShapes.find((shape) => shape.directionKeys.includes(directionKey))?.points ?? null
   }
-
-  if (!officialRouteRequested.has(lineId)) {
-    officialRouteRequested.add(lineId)
-    void fetchOfficialRoute(lineId).then((route) => {
-      // Se pudo apagar el ajuste o cambiar de linea mientras tanto.
-      if (!route || !map || !state.settings.advancedFeatures) {
-        if (!route) {
-          // Un fallo no se recuerda para siempre: otra visita puede reintentar.
-          officialRouteRequested.delete(lineId)
+  if (!gtfsShapesLoading) {
+    gtfsShapesLoading = true
+    void loadLineShapes()
+      .then((shapes) => {
+        gtfsShapes = shapes
+        mapPaintKey = ''
+        if (map) {
+          paintStopMarkers()
         }
-        return
-      }
-      mapPaintKey = ''
-      paintStopMarkers()
-    })
+      })
+      .catch((error: unknown) => {
+        log('warn', 'mapa', `Sin trazado del GTFS: ${errorMessage(error)}`)
+      })
+      .finally(() => {
+        gtfsShapesLoading = false
+      })
   }
   return null
 }
@@ -4644,7 +4946,14 @@ function paintMapMe(): void {
 
 /** Marcador de una parada con su globo. Es el mismo en la red, en un recorrido y en "Cerca". */
 function stopMarker(stop: NetworkStop, icon: L.DivIcon, zIndexOffset: number): L.Marker {
-  const marker = L.marker([stop.lat, stop.lon], { icon, keyboard: false, zIndexOffset })
+  // Con teclado se puede ir de parada en parada (Tab) y abrir su globo (Intro).
+  const marker = L.marker([stop.lat, stop.lon], {
+    icon,
+    keyboard: true,
+    title: `Parada ${stop.stopId}: ${stop.stopName}`,
+    alt: `Parada ${stop.stopId}: ${stop.stopName}`,
+    zIndexOffset,
+  })
 
   marker.bindPopup(buildStopPopup(stop), {
     className: 'map-popup',
@@ -4725,13 +5034,13 @@ function paintStopMarkers(): void {
   // porque el numero de orden ES la informacion. Sin recorrido, lo que decide
   // el dibujo es el nivel de acercamiento.
   const grouping = showingAll && zoom < CLUSTER_MAX_ZOOM
-  // Recorrido oficial de la linea ("Funciones avanzadas"). Si aun no esta, o
-  // falla, se dibuja el trazado de siempre uniendo paradas.
-  const officialPath = showingAll ? null : officialRoutePath(direction.key.split('|')[0] ?? '')
+  // Trazado del GTFS. Si aún no está, o ese sentido no lo trae, se unen las
+  // paradas en orden.
+  const officialPath = showingAll ? null : gtfsRoutePath(direction.key)
   // "Estás aquí" va en su propia capa (`paintMapMe`) y ya no entra en la firma:
   // una lectura nueva del GPS no tiene por que tocar las paradas.
   const key = [
-    officialPath ? 'oficial' : 'paradas',
+    officialPath ? 'gtfs' : 'paradas',
     state.search.directionKey || 'todas',
     state.search.selectedStopId ?? '',
     grouping ? `grupo:${Math.floor(zoom)}` : 'sueltas',
@@ -4787,7 +5096,7 @@ function paintStopMarkers(): void {
   if (!showingAll && officialPath) {
     items.push({
       id: 'trazado',
-      sig: `${color}|oficial`,
+      sig: `${color}|gtfs`,
       create: () => L.polyline(officialPath, { color, weight: 5, opacity: 0.75, interactive: false }),
     })
   } else if (!showingAll && points.length > 1) {
@@ -4859,7 +5168,7 @@ function stopClusterItems(stops: NetworkStop[], zoom: number): MapItem[] {
     // El grupo se planta en el centro de gravedad de sus paradas, no en el de
     // la casilla: asi cae encima del barrio y no en mitad del campo de al lado.
     const center: [number, number] = [cell.lat / cell.stops.length, cell.lon / cell.stops.length]
-    const size = cell.stops.length >= 25 ? 52 : cell.stops.length >= 10 ? 46 : 40
+    const size = cell.stops.length >= 25 ? 38 : cell.stops.length >= 10 ? 33 : 28
     const members = cell.stops.map((stop) => stop.stopId).join(',')
 
     items.push({
@@ -4875,7 +5184,8 @@ function stopClusterItems(stops: NetworkStop[], zoom: number): MapItem[] {
             iconSize: [size, size],
             iconAnchor: [size / 2, size / 2],
           }),
-          keyboard: false,
+          keyboard: true,
+          title: `${cell.stops.length} paradas. Acercar para verlas`,
           zIndexOffset: 200,
         })
 
@@ -5112,8 +5422,8 @@ function locationNeededOn(tab: TabId): boolean {
  * diferencia con Buscar, donde pedir la ubicación es justo lo que se ha pedido.
  */
 
-/** Cada cuánto se vuelve a comprobar, con Inicio delante, que la ubicación sigue activada. */
-const HOME_RECHECK_MS = 30_000
+/* Cada cuánto se vuelve a comprobar, con Inicio delante, que la ubicación sigue
+   activada: `refreshIntervalMs('homeLocation')` (30 s recomendado). */
 
 /** Una posición más vieja que esto no vale para decidir qué parada tienes al lado. */
 const HOME_FIX_MAX_AGE_MS = 180_000

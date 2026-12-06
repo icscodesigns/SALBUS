@@ -40,8 +40,55 @@ export async function loadNetwork(url = '/data/network.json'): Promise<Network> 
   return buildNetwork(payload)
 }
 
+/**
+ * El operador repite colores: la 26 lleva el de la 1, la 28 el de la 2 y las 91
+ * a 99 (servicios nocturnos y de refuerzo) los de la 1 a la 9. En la app no
+ * puede haber dos líneas del mismo color, así que estas llevan uno propio.
+ */
+const COLOR_OVERRIDES: Record<string, string> = {
+  '26': '#b45309',
+  '28': '#1e3a8a',
+  '91': '#86198f',
+  '92': '#3f6212',
+  '93': '#9f1239',
+  '94': '#155e75',
+  '95': '#0369a1',
+  '96': '#854d0e',
+  '97': '#44403c',
+  '98': '#4338ca',
+  '99': '#64748b',
+}
+
+/**
+ * Colores únicos: se aplican los propios de arriba y, si aún quedase alguno
+ * repetido (una línea nueva del operador), se oscurece hasta que no choque.
+ */
+export function uniqueLineColors<T extends { lineId: string, color: string }>(lines: T[]): T[] {
+  const used = new Set<string>()
+  return lines.map((line) => {
+    let color = (COLOR_OVERRIDES[line.lineId] ?? line.color).toLowerCase()
+    let step = 0
+    while (used.has(color) && step < 12) {
+      step += 1
+      color = shade(line.color, -0.12 * step)
+    }
+    used.add(color)
+    return color === line.color.toLowerCase() ? line : { ...line, color }
+  })
+}
+
+function shade(hex: string, amount: number): string {
+  const value = Number.parseInt(hex.replace('#', ''), 16)
+  const channel = (shift: number) => {
+    const base = (value >> shift) & 255
+    const next = amount < 0 ? base * (1 + amount) : base + (255 - base) * amount
+    return Math.max(0, Math.min(255, Math.round(next)))
+  }
+  return `#${[16, 8, 0].map((shift) => channel(shift).toString(16).padStart(2, '0')).join('')}`
+}
+
 export function buildNetwork(payload: NetworkPayload): Network {
-  const lines = payload.lines ?? []
+  const lines = uniqueLineColors(payload.lines ?? [])
   const lineById = new Map(lines.map((line) => [line.lineId, line]))
   const directionByKey = new Map<string, LineDirection>()
 

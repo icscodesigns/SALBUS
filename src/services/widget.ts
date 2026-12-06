@@ -1,116 +1,98 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 
 /**
- * Widget de paradas favoritas de la pantalla de inicio.
+ * Widget de accesos directos parada > línea de la pantalla de inicio.
  *
- * El widget lo dibuja Android, fuera de la WebView, y por tanto no puede leer ni
- * las favoritas (que viven en el localStorage) ni la red oficial de lineas. Este
- * modulo es lo que cubre esa distancia, en los dos sentidos:
+ * El widget lo dibuja Android, fuera de la WebView: no puede leer ni las
+ * paradas guardadas (localStorage) ni la red oficial. Este módulo cubre esa
+ * distancia en los dos sentidos:
  *
- *   - `syncWidgetStops` le baja los nombres de las paradas guardadas cada vez
- *     que esa lista cambia. El widget no tiene refresco propio: lo que se le
- *     mande es lo que ensenara hasta la proxima vez.
+ *   - `syncWidgetOptions` le baja las paradas guardadas con sus líneas y
+ *     sentidos, que es entre lo que su selector deja elegir.
  *
- *   - `takeWidgetStop` recoge la parada que se acaba de pulsar en el, para abrir
- *     su hoja de "Avisarme del proximo bus". Elegir linea y sentido necesita la
- *     red oficial, asi que esa ventana solo puede levantarse aqui.
+ *   - `takeWidgetShortcut` recoge el acceso que se acaba de tocar, para empezar
+ *     a seguir ese autobús.
  *
- * Fuera de Android nada de esto existe y todas las funciones son inocuas: en el
- * navegador no hay pantalla de inicio donde poner un widget.
+ * Fuera de Android todo es inocuo: en el navegador no hay widgets.
  */
 
-/** Una parada tal y como la ensena el widget. */
-export interface WidgetStop {
-  stopId: string
+export interface WidgetDirectionOption {
+  key: string
+  destination: string
+}
+
+export interface WidgetLineOption {
+  id: string
+  color: string
+  directions: WidgetDirectionOption[]
+}
+
+export interface WidgetStopOption {
+  id: string
   /** Lo que se lee en la app: el alias si lo tiene, si no el nombre oficial. */
   label: string
+  lines: WidgetLineOption[]
+}
+
+export interface WidgetShortcut {
+  stopId: string
+  lineId: string
+  directionKey: string
 }
 
 interface WidgetPlugin {
-  /** Sustituye las paradas del widget por estas y lo redibuja. */
-  sync(options: { stops: Array<{ id: string, label: string }> }): Promise<void>
-  /** La parada pulsada en el widget, una sola vez: al leerla se olvida. */
-  pendingStop(): Promise<{ stopId: string | null }>
-  addListener(
-    event: 'openStop',
-    handler: (payload: { stopId: string }) => void,
-  ): Promise<{ remove: () => Promise<void> }>
+  sync(options: { stops: WidgetStopOption[] }): Promise<void>
+  pendingShortcut(): Promise<{ shortcut: WidgetShortcut | null }>
+  addListener(event: 'openShortcut', handler: () => void): Promise<{ remove: () => Promise<void> }>
 }
 
 const Widget = registerPlugin<WidgetPlugin>('Widget')
 
-/**
- * Cuantas paradas puede llegar a ensenar el widget mas grande.
- *
- * El mismo numero vive en `WidgetStore.MAX_STOPS`. Aqui sirve para no mandar una
- * lista de cuarenta paradas de la que el widget solo mirara las primeras.
- */
-export const WIDGET_MAX_STOPS = 4
+/** Huecos del widget más ancho; el mismo número vive en `ShortcutStore.MAX_SLOTS`. */
+export const WIDGET_MAX_SLOTS = 4
 
 function supported(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android'
 }
 
-/**
- * Baja al widget las paradas guardadas, en el mismo orden en que se ven en
- * Inicio: el widget pequeno ensena la primera, el grande las cuatro primeras.
- */
-export async function syncWidgetStops(stops: WidgetStop[]): Promise<void> {
+/** Baja al widget las paradas guardadas, con sus líneas y sentidos. */
+export async function syncWidgetOptions(stops: WidgetStopOption[]): Promise<void> {
   if (!supported()) {
     return
   }
 
   try {
-    await Widget.sync({
-      stops: stops.slice(0, WIDGET_MAX_STOPS).map((stop) => ({
-        id: stop.stopId,
-        label: stop.label,
-      })),
-    })
+    await Widget.sync({ stops })
   } catch {
-    // Que el widget se quede con la lista de antes no puede impedir guardar una
-    // parada: es una copia de conveniencia, no el dato.
+    // Es una copia de conveniencia: que falle no puede impedir guardar una parada.
   }
 }
 
-/**
- * La parada pulsada en el widget, si hay alguna sin atender.
- *
- * Se PREGUNTA en vez de esperar un evento porque pulsar el widget casi siempre
- * trae la app desde cero o desde segundo plano, y en los dos casos el aviso
- * llegaria antes de que esta pagina tuviera oyentes. La parte nativa la guarda y
- * aqui se recoge al arrancar y cada vez que la app vuelve a primer plano.
- */
-export async function takeWidgetStop(): Promise<string | null> {
+/** El acceso tocado en el widget, si hay alguno sin atender. Se lee una sola vez. */
+export async function takeWidgetShortcut(): Promise<WidgetShortcut | null> {
   if (!supported()) {
     return null
   }
 
   try {
-    const { stopId } = await Widget.pendingStop()
-    return stopId && stopId.length > 0 ? stopId : null
+    const { shortcut } = await Widget.pendingShortcut()
+    return shortcut && shortcut.stopId && shortcut.lineId ? shortcut : null
   } catch {
     return null
   }
 }
 
 /**
- * Avisa de un toque en el widget con la app ya delante.
- *
- * Es el caso raro —para llegar al widget hay que estar en la pantalla de
- * inicio—, asi que esto complementa a `takeWidgetStop`, no lo sustituye.
- *
- * El aviso NO trae la parada a proposito: quien la lee es siempre
- * `takeWidgetStop`, que ademas la olvida. Si esta se sirviera del evento y
- * aquella de la consulta, el mismo toque podria atenderse dos veces.
+ * Avisa de un toque en el widget con la app ya delante. No trae el acceso: quien
+ * lo lee es siempre `takeWidgetShortcut`, que además lo olvida.
  */
-export async function onWidgetStopTap(handler: () => void): Promise<void> {
+export async function onWidgetShortcutTap(handler: () => void): Promise<void> {
   if (!supported()) {
     return
   }
 
   try {
-    await Widget.addListener('openStop', () => handler())
+    await Widget.addListener('openShortcut', () => handler())
   } catch {
     // Sin el oyente queda la consulta al volver a primer plano.
   }
