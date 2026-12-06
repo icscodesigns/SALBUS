@@ -66,6 +66,29 @@ export function versionFromSubject(subject) {
  * versionCode mayor, que es lo que hace que la actualizacion se ofrezca— hasta
  * que un commit nuevo la renombre.
  */
+/** Tope de Y y Z: cada uno va de 0 a 10. */
+export const VERSION_DIGIT_MAX = 10
+
+/**
+ * Avanza Z `steps` veces con el formato X.Y.Z (norma de Iván, 2026-12-06):
+ *
+ *  - cada commit publicado (commit y push a main) suma 1 a Z;
+ *  - Y y Z van de 0 a 10; al pasar de 10 vuelven a 0 y suman 1 a la cifra de
+ *    su izquierda (7.9.10 → 7.10.0, 7.10.10 → 8.0.0).
+ *
+ * Es contar en base 11 con Y y Z como las dos cifras de la derecha. El nombre
+ * solo se lee: lo que decide si hay actualizacion sigue siendo el versionCode
+ * de la etiqueta, asi que las etiquetas antiguas vX.Y-bNNNN se siguen
+ * comparando igual.
+ */
+export function bumpVersion(base, steps) {
+  const [x = 0, y = 0, z = 0] = String(base).split('.').map((part) => Number.parseInt(part, 10) || 0)
+  const radix = VERSION_DIGIT_MAX + 1
+  const total = y * radix + z + Math.max(0, steps)
+  const carryY = Math.floor(total / radix)
+  return `${x + Math.floor(carryY / radix)}.${carryY % radix}.${total % radix}`
+}
+
 export function commitVersionName(limit = 200) {
   try {
     const log = execFileSync('git', ['log', `-${limit}`, '--pretty=%s'], {
@@ -73,10 +96,13 @@ export function commitVersionName(limit = 200) {
       encoding: 'utf8',
     })
 
-    for (const line of log.split('\n')) {
-      const name = versionFromSubject(line)
+    // El ultimo commit titulado con la version fija la base; cada commit
+    // posterior (un commit y push a main) avanza Z una unidad.
+    const subjects = log.split('\n')
+    for (let index = 0; index < subjects.length; index += 1) {
+      const name = versionFromSubject(subjects[index])
       if (name) {
-        return name
+        return bumpVersion(name, index)
       }
     }
   } catch {

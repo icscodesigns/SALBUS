@@ -50,16 +50,34 @@ static def readPackageVersion(rootDir) {
  * pueden venir commits normales, que no renombran nada. Solo se pide que sean
  * digitos y puntos: es lo que distingue "v5.1" de "arreglar el mapa".
  */
+/*
+ * Formato X.Y.Z: el commit titulado con la version fija la base y cada commit
+ * posterior suma 1 a Z. Y y Z van de 0 a 10; al pasar de 10 vuelven a 0 y suman
+ * 1 a la cifra de su izquierda (7.9.10 -> 7.10.0, 7.10.10 -> 8.0.0). Misma
+ * cuenta que bumpVersion en tools/version.mjs.
+ */
+static def bumpVersion(String base, int steps) {
+    def parts = base.tokenize('.').collect { it.isInteger() ? it.toInteger() : 0 }
+    while (parts.size() < 3) {
+        parts << 0
+    }
+    def radix = 11
+    def total = parts[1] * radix + parts[2] + Math.max(0, steps)
+    def carryY = total.intdiv(radix)
+    return "${parts[0] + carryY.intdiv(radix)}.${carryY % radix}.${total % radix}"
+}
+
 static def gitVersionName(providers) {
     try {
         def log = providers.exec {
             commandLine 'git', 'log', '-200', '--pretty=%s'
         }.standardOutput.asText.get()
 
-        for (line in log.readLines()) {
-            def matcher = (line.trim() =~ /^v?(\d+(?:\.\d+)*)$/)
+        def subjects = log.readLines()
+        for (int index = 0; index < subjects.size(); index++) {
+            def matcher = (subjects[index].trim() =~ /^v?(\d+(?:\.\d+)*)$/)
             if (matcher.matches()) {
-                return matcher.group(1)
+                return bumpVersion(matcher.group(1), index)
             }
         }
     } catch (Exception ignored) {

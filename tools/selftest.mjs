@@ -883,7 +883,7 @@ async function main() {
   } = await import(
     pathToUrl(path.join(build, 'release-parser.js'))
   )
-  const { resolveVersion, VERSION_CODE_BASE, versionFromSubject, commitVersionName } = await import(
+  const { resolveVersion, VERSION_CODE_BASE, versionFromSubject, commitVersionName, bumpVersion } = await import(
     pathToUrl(path.join(projectRoot, 'tools', 'version.mjs'))
   )
 
@@ -918,6 +918,14 @@ async function main() {
     versionFromSubject('arreglar el mapa') === null
       && versionFromSubject('v5.1 y algo mas') === null
       && versionFromSubject('') === null)
+  check('version X.Y.Z: cada commit suma 1 a Z',
+    bumpVersion('7.9', 0) === '7.9.0' && bumpVersion('7.9', 3) === '7.9.3' && bumpVersion('7.9.4', 1) === '7.9.5')
+  check('version X.Y.Z: Z pasa de 10 a 0 y suma 1 a Y',
+    bumpVersion('7.9.10', 1) === '7.10.0' && bumpVersion('7.9.9', 2) === '7.10.0')
+  check('version X.Y.Z: con Y y Z en 10, la siguiente suma 1 a X',
+    bumpVersion('7.10.10', 1) === '8.0.0' && bumpVersion('7.10.9', 1) === '7.10.10')
+  check('Gradle avanza la version con la misma cuenta (base 11)',
+    gradle.includes('def radix = 11') && gradle.includes('bumpVersion(matcher.group(1), index)'))
   check('el nombre sale de la historia real del repositorio',
     commitVersionName() === version.versionName, String(commitVersionName()))
 
