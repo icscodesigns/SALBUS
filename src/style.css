@@ -160,7 +160,7 @@ p {
 }
 
 /* ==================================================================
-   Pantalla de carga (1 s)
+   Pantalla de carga (1,16 s de animacion + 0,29 s para apreciarla)
    ================================================================== */
 
 .splash {
@@ -181,7 +181,7 @@ p {
      lenta. `will-change` la mantiene en su propia capa para que el fundido no
      obligue a repintar nada. */
   will-change: opacity;
-  animation: splash-out 0.32s ease 1s forwards, splash-release 0.01s step-start 1s forwards;
+  animation: splash-out 0.32s ease 1.45s forwards, splash-release 0.01s step-start 1.45s forwards;
 }
 
 .splash.is-done {
@@ -212,11 +212,26 @@ p {
 }
 
 /* Recorrido: la linea se dibuja de izquierda a derecha y cada parada se
-   enciende cuando la linea llega a ella; la ultima, en amarillo. */
+   enciende cuando la linea llega a ella; la ultima, en amarillo.
+
+   TODO se anima con `transform` y `opacity` sobre capas propias, que mueve el
+   compositor aunque el hilo principal este ocupado cargando la red de lineas:
+   asi va fluida aunque el arranque trabaje a la vez. La linea no se "dibuja"
+   (stroke-dashoffset va por el hilo principal y daba tirones): una ventana
+   que se desplaza a la derecha la va descubriendo, y su contenido se desplaza
+   lo mismo hacia el otro lado para quedarse quieto. */
 .splash-route {
+  position: relative;
   margin-top: 26px;
   width: 190px;
   height: 40px;
+}
+
+.splash-route svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   overflow: visible;
 }
 
@@ -226,34 +241,59 @@ p {
   stroke-linecap: round;
 }
 
-.splash-route-base {
+.splash-route-base path {
   stroke: rgba(255, 255, 255, 0.22);
 }
 
-.splash-route-line {
+.splash-route-line path {
   stroke: rgba(255, 255, 255, 0.95);
-  stroke-dasharray: 220;
-  stroke-dashoffset: 220;
-  animation: splash-draw 0.82s cubic-bezier(0.65, 0, 0.35, 1) 0.08s forwards;
 }
 
-.splash-route circle {
-  fill: var(--brand-700);
-  stroke: #fff;
-  stroke-width: 2.5;
-  transform-box: fill-box;
-  transform-origin: center;
+.splash-route-clip,
+.splash-route-inner {
+  position: absolute;
+  inset: -4px 0;
+  will-change: transform;
+  animation: 0.82s cubic-bezier(0.65, 0, 0.35, 1) 0.08s both;
+}
+
+.splash-route-clip {
+  overflow: hidden;
+  animation-name: splash-reveal;
+}
+
+.splash-route-inner {
+  inset: 4px 0;
+  animation-name: splash-reveal-counter;
+}
+
+/* Las paradas aparecen cuando la ventana llega a ellas (curva de la linea:
+   al 0 %, 40 %, 60 % y 100 % del tiempo). */
+.splash-route i {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--brand-700);
+  box-shadow: inset 0 0 0 2.5px #fff;
+  will-change: transform;
   transform: scale(0);
   animation: splash-stop 0.26s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
 }
 
-.splash-route circle:nth-of-type(1) { animation-delay: 0.08s; }
-.splash-route circle:nth-of-type(2) { animation-delay: 0.32s; }
-.splash-route circle:nth-of-type(3) { animation-delay: 0.56s; }
-.splash-route circle:nth-of-type(4) { animation-delay: 0.8s; fill: #ffcf3d; }
+.splash-route i:nth-of-type(1) { animation-delay: 0.08s; }
+.splash-route i:nth-of-type(2) { animation-delay: 0.41s; }
+.splash-route i:nth-of-type(3) { animation-delay: 0.57s; }
+.splash-route i:nth-of-type(4) { animation-delay: 0.9s; background: #ffcf3d; }
 
-@keyframes splash-draw {
-  to { stroke-dashoffset: 0; }
+@keyframes splash-reveal {
+  from { transform: translateX(-100%); }
+  to { transform: none; }
+}
+
+@keyframes splash-reveal-counter {
+  from { transform: translateX(100%); }
+  to { transform: none; }
 }
 
 @keyframes splash-stop {
@@ -261,8 +301,9 @@ p {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .splash-route-line { animation-duration: 0.01s; animation-delay: 0s; }
-  .splash-route circle { animation-duration: 0.01s; animation-delay: 0s; }
+  .splash-route-clip,
+  .splash-route-inner,
+  .splash-route i { animation-duration: 0.01s; animation-delay: 0s; }
 }
 
 @keyframes splash-mark {

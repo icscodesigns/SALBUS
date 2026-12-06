@@ -25,11 +25,15 @@
       </div>
       <p class="splash-name">SALBUS</p>
       <p class="splash-tagline">Autobuses urbanos de Salamanca</p>
-      <svg class="splash-route" viewBox="0 0 190 40" aria-hidden="true">
-        <path class="splash-route-base" d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" />
-        <path class="splash-route-line" d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" />
-        <circle cx="8" cy="30" r="6" /><circle cx="66" cy="16" r="6" /><circle cx="124" cy="16" r="6" /><circle cx="182" cy="30" r="6" />
-      </svg>
+      <div class="splash-route" aria-hidden="true">
+        <svg class="splash-route-base" viewBox="0 0 190 40"><path d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" /></svg>
+        <div class="splash-route-clip">
+          <div class="splash-route-inner">
+            <svg class="splash-route-line" viewBox="0 0 190 40"><path d="M8 30 C 50 30, 50 10, 95 10 S 140 30, 182 30" /></svg>
+          </div>
+        </div>
+        <i style="left:2px;top:24px"></i><i style="left:60px;top:10px"></i><i style="left:118px;top:10px"></i><i style="left:176px;top:24px"></i>
+      </div>
     </div>
 
     <div id="app"></div>

@@ -435,8 +435,8 @@ async function main() {
   const css = await readSource(path.join(projectRoot, 'src', 'style.css'))
   const splashDuration = css.match(/animation:\s*splash-out[^;]*?([\d.]+)s\s+forwards/)
   check(
-    'la animación de carga dura 1 s',
-    /animation: splash-out 0\.32s ease 1s forwards/.test(css),
+    'la animación de carga se ve completa y se retira a 1,45 s',
+    /animation: splash-out 0\.32s ease 1\.45s forwards/.test(css),
     splashDuration?.[0] ?? 'no encontrada',
   )
 
@@ -1974,9 +1974,9 @@ async function main() {
     // retira a media animacion.
     {
       const css = await readSource(path.join(projectRoot, 'src', 'style.css'))
-      check('la animacion de inicio dura 1 s',
-        /animation: splash-out 0\.32s ease 1s forwards/.test(css)
-          && mainSource.includes('const SPLASH_MS = 1_000')
+      check('la animacion de inicio se retira a la vez en CSS y en main.ts (1,45 s)',
+        /animation: splash-out 0\.32s ease 1\.45s forwards/.test(css)
+          && mainSource.includes('const SPLASH_MS = 1_450')
           && mainSource.includes('Math.max(0, SPLASH_MS - elapsed)'))
     }
 

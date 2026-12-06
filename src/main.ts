@@ -488,7 +488,7 @@ let mapItemsScope = ''
  * esperar por una animacion a quien solo quiere saber cuanto falta para su
  * autobus.
  */
-const SPLASH_MS = 1_000
+const SPLASH_MS = 1_450
 
 /**
  * Si pasado este tiempo la app sigue sin estar lista, se dice en pantalla en
@@ -624,7 +624,8 @@ async function bootstrap(): Promise<void> {
     log('error', 'arranque', errorMessage(error))
   }
 
-  // La animación dura 1 s exacto; no se retira antes para que no parpadee.
+  // La animación termina a 1,16 s y se deja ver completa casi 0,3 s más; nunca
+  // se retira antes, aunque la app ya esté lista.
   const elapsed = Date.now() - splashStartedAt
   window.setTimeout(() => dismissSplash(), Math.max(0, SPLASH_MS - elapsed))
 
