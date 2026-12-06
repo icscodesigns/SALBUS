@@ -126,6 +126,7 @@ import {
   stopName,
   TOUR_STEPS,
   toggleScheduleDisclaimer,
+  toggleScheduleGroup,
   trackingDirectionOptions,
   trackingArrival,
   trackingStopsAway,
@@ -3821,6 +3822,11 @@ async function handleAction(action: string, element: HTMLElement): Promise<void>
 
     case 'toggle-schedule-disclaimer':
       toggleScheduleDisclaimer()
+      render()
+      return
+
+    case 'toggle-schedule-group':
+      toggleScheduleGroup(element.dataset.key ?? '')
       render()
       return
 

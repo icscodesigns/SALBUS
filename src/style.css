@@ -4430,10 +4430,109 @@ button.tour-backdrop {
    importan van marcadas. */
 
 .schedule-group {
-  padding: 12px;
-  border-radius: var(--r-md);
+  border-radius: 18px;
   border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+/* Diseño B: todo el bloque de arriba (días + dos casillas) pliega y despliega. */
+.schedule-toggle {
+  display: block;
+  width: 100%;
+  padding: 11px 12px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.schedule-toggle:focus-visible {
+  outline: 3px solid var(--brand-500);
+  outline-offset: -3px;
+  border-radius: 18px;
+}
+
+.schedule-head > svg {
+  width: 20px;
+  height: 20px;
+  margin-left: auto;
+  color: var(--text-3);
+  transition: transform 0.26s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.schedule-group.is-open .schedule-head > svg {
+  transform: rotate(180deg);
+}
+
+.schedule-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.schedule-stats > span {
+  padding: 7px 10px;
+  border-radius: 12px;
   background: var(--surface-2);
+}
+
+.schedule-group.is-today .schedule-stats > span {
+  background: var(--info-soft);
+}
+
+.schedule-stats small {
+  display: block;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.schedule-stats strong {
+  font-size: 16px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-stats strong i {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-2);
+  margin-left: 2px;
+}
+
+/* Las horas: misma animación de altura (0fr → 1fr) que las paradas. */
+.schedule-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.26s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.schedule-group.is-open .schedule-body {
+  grid-template-rows: 1fr;
+}
+
+.schedule-body-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.schedule-body .schedule-times {
+  border-top: 1px solid var(--border);
+  padding: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .schedule-body,
+  .schedule-head > svg {
+    transition: none;
+  }
 }
 
 .schedule-group + .schedule-group {
@@ -4444,7 +4543,6 @@ button.tour-backdrop {
    casi iguales, el que sirve ahora mismo tiene que encontrarse solo. */
 .schedule-group.is-today {
   border-color: color-mix(in srgb, var(--brand-500) 40%, var(--border));
-  background: color-mix(in srgb, var(--brand-500) 6%, var(--surface-2));
 }
 
 .schedule-head {
@@ -4452,7 +4550,7 @@ button.tour-backdrop {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .schedule-head strong {

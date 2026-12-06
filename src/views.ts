@@ -3243,7 +3243,7 @@ function renderDirectionSchedule(line: TransitLine, direction: LineDirection): s
         </div>
       </div>
       <div class="sched-card-body">
-        ${ordered.map((group) => renderScheduleGroup(group, group.dayTypes.includes(today))).join('')}
+        ${ordered.map((group) => renderScheduleGroup(group, group.dayTypes.includes(today), `${direction.key}|${group.dayTypes.join(',')}`)).join('')}
         ${renderScheduleLegend()}
       </div>
     </section>
@@ -3260,21 +3260,33 @@ function renderDirectionSchedule(line: TransitLine, direction: LineDirection): s
 function renderScheduleGroup(
   group: { labels: string[], times: string[] },
   isToday: boolean,
+  key: string,
 ): string {
   const marks = markSchedule(group.times)
   const frequency = scheduleFrequency(group.times)
   const next = isToday ? nextDepartureIndexes(group.times, new Date(), 3) : new Set<number>()
+  const open = openScheduleGroups.has(key)
+  const days = joinDayLabels(group.labels)
 
+  // Diseño B: el horario (qué días) de título y dos casillas, frecuencia y
+  // salidas. Plegado por defecto; al tocarlo se despliegan las horas, con la
+  // misma animación de altura que las paradas guardadas.
   return `
-    <div class="schedule-group${isToday ? ' is-today' : ''}">
-      <div class="schedule-head">
-        <strong>${esc(joinDayLabels(group.labels))}</strong>
-        ${isToday ? '<span class="pill is-ok">Hoy</span>' : ''}
-        <span class="schedule-meta">
-          <span class="schedule-meta-item">${icon('bus')}${group.times.length} ${group.times.length === 1 ? 'salida' : 'salidas'}</span>
-          ${frequency ? `<span class="schedule-meta-item">${icon('clock')}${esc(frequency)}</span>` : ''}
+    <div class="schedule-group${isToday ? ' is-today' : ''}${open ? ' is-open' : ''}">
+      <button class="schedule-toggle" type="button" data-action="toggle-schedule-group" data-key="${esc(key)}"
+        aria-expanded="${open}" aria-label="${esc(`${days}: ${frequency ? `cada ${frequency} min` : 'sin frecuencia fija'}, ${group.times.length} salidas. ${open ? 'Plegar' : 'Ver las horas'}`)}">
+        <span class="schedule-head">
+          <strong>${esc(days)}</strong>
+          ${isToday ? '<span class="pill is-ok">Hoy</span>' : ''}
+          ${icon('chevronDown')}
         </span>
-      </div>
+        <span class="schedule-stats">
+          <span><small>Frecuencia</small><strong>${frequency ? `${esc(frequency)}<i>min</i>` : '—'}</strong></span>
+          <span><small>Salidas</small><strong>${group.times.length}</strong></span>
+        </span>
+      </button>
+      <div class="schedule-body"${open ? '' : ' inert'}>
+      <div class="schedule-body-inner">
       <div class="schedule-times">
         ${group.times
           .map((clock, index) => {
@@ -3287,13 +3299,24 @@ function renderScheduleGroup(
           })
           .join('')}
       </div>
+      </div>
+      </div>
     </div>
   `
 }
 
+/** Paneles de horario desplegados (sentido|días). Plegados por defecto. */
+const openScheduleGroups = new Set<string>()
+
+export function toggleScheduleGroup(key: string): void {
+  if (!openScheduleGroups.delete(key)) {
+    openScheduleGroups.add(key)
+  }
+}
+
 /**
- * Frecuencia de paso en servicio (sin contar los descansos): «Cada 12 min» o
- * «Cada 10–15 min» cuando varía a lo largo del día.
+ * Frecuencia de paso en servicio (sin contar los descansos), en minutos: «12»
+ * o «10–15» cuando varía a lo largo del día.
  */
 function scheduleFrequency(times: string[]): string {
   const gaps: number[] = []
@@ -3310,7 +3333,7 @@ function scheduleFrequency(times: string[]): string {
   const at = (share: number) => gaps[Math.min(gaps.length - 1, Math.floor(share * gaps.length))]
   const low = Math.round(at(0.2))
   const high = Math.round(at(0.8))
-  return low === high ? `Cada ${low} min` : `Cada ${low}–${high} min`
+  return low === high ? `${low}` : `${low}–${high}`
 }
 
 /** Las `count` salidas siguientes a la hora actual (posiciones en la lista). */
