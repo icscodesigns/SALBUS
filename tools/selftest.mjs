@@ -1232,6 +1232,17 @@ async function main() {
   check('el aviso lleva la hora de actualizacion en hh:mm',
     service.includes('new SimpleDateFormat("HH:mm"'))
 
+  // Distancia y velocidad del autobus que se sigue, bajo el tiempo de llegada.
+  const arrivalsClient = await readSource(
+    path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas',
+      'salbus', 'ArrivalsClient.java'),
+  )
+  check('el aviso de seguimiento muestra distancia y velocidad del autobus',
+    arrivalsClient.includes('speedToKmh(row.opt("speed"))')
+      && arrivalsClient.includes('final int distanceMeters;')
+      && service.includes('motionText(job.skip > 0 ? next : arrival)')
+      && service.includes('static String formatDistance(int meters)'))
+
   const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
 
   // El servicio ya publica su aviso de "completado": publicar otro desde la web

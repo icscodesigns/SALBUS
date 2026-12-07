@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core'
 import { LocalNotifications } from '@capacitor/local-notifications'
 
 import type { PermissionState } from '../state'
+import { formatDistance } from './arrival-parser'
 
 /**
  * Notificaciones locales.
@@ -96,6 +97,32 @@ export interface TrackingNotification {
    * app se ha quedado colgada.
    */
   stopsAway?: string
+  /** Metros que le faltan al autobus; ausente si la fuente no lo da. */
+  distanceMeters?: number
+  /** Velocidad del autobus en km/h; ausente si la fuente no la da. */
+  speedKmh?: number
+}
+
+/**
+ * Distancia y velocidad del autobus («A 1,2 km · 25 km/h»), igual que el
+ * servicio nativo (BusTrackingService.motionText). Vacio si no consta nada.
+ */
+export function describeMotion(distanceMeters?: number, speedKmh?: number): string {
+  const distance = formatDistance(distanceMeters)
+  const speed =
+    typeof speedKmh === 'number' && Number.isFinite(speedKmh) && speedKmh >= 0
+      ? speedKmh === 0 ? 'detenido' : `${Math.round(speedKmh)} km/h`
+      : null
+  if (distance && speed) {
+    return `A ${distance} · ${speed}`
+  }
+  if (distance) {
+    return `A ${distance}`
+  }
+  if (!speed) {
+    return ''
+  }
+  return speed === 'detenido' ? 'Detenido' : `Va a ${speed}`
 }
 
 export async function showTrackingNotification(payload: TrackingNotification): Promise<void> {
@@ -118,6 +145,9 @@ export async function showTrackingNotification(payload: TrackingNotification): P
   // las paradas dicen si ese numero se puede creer. Un "en 2 min · a 5 paradas"
   // avisa de que el contador va a dar un salto.
   const where = payload.stopsAway ? ` · ${payload.stopsAway}` : ''
+  // Debajo del tiempo, cuanto le falta y a que va el autobus que se sigue.
+  const motion = describeMotion(payload.distanceMeters, payload.speedKmh)
+  const motionLine = motion ? `\n${motion}` : ''
   const clock = payload.updatedAt.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
 
   // Linea y direccion en el titulo; tiempo, paradas y hora de los ultimos datos
@@ -128,7 +158,7 @@ export async function showTrackingNotification(payload: TrackingNotification): P
         {
           id: payload.id,
           title: `Línea ${payload.lineId} · ${payload.destination}`,
-          body: `${eta}${where}\nActualizado a las ${clock}${suffix}`,
+          body: `${eta}${where}${motionLine}\nActualizado a las ${clock}${suffix}`,
           channelId: CHANNEL_ID,
           smallIcon: SMALL_ICON,
           ongoing: true,

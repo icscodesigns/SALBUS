@@ -1350,6 +1350,12 @@ public class BusTrackingService extends Service {
                 status = status + " · " + where;
             }
 
+            // Debajo, cuanto le falta y a que va el autobus que se sigue.
+            String motion = motionText(job.skip > 0 ? next : arrival);
+            if (!motion.isEmpty()) {
+                status = status + "\n" + motion;
+            }
+
             update(job, slot, title(job), body(job, status));
             notifyUi(job, result.status, minutes, arrival.arriving);
             return false;
@@ -1680,6 +1686,39 @@ public class BusTrackingService extends Service {
      * decia nada, y la direccion aparecia dos veces: tras el nombre de la
      * parada y otra vez como contador.
      */
+    /**
+     * Distancia y velocidad del autobus («A 1,2 km · 25 km/h»), con el mismo
+     * formato que formatDistance en la web. Lo que la fuente no da se omite.
+     */
+    static String motionText(ArrivalsClient.Arrival bus) {
+        if (bus == null) {
+            return "";
+        }
+        String distance = formatDistance(bus.distanceMeters);
+        String speed = bus.speedKmh < 0 ? "" : bus.speedKmh == 0 ? "detenido" : bus.speedKmh + " km/h";
+        if (!distance.isEmpty() && !speed.isEmpty()) {
+            return "A " + distance + " · " + speed;
+        }
+        if (!distance.isEmpty()) {
+            return "A " + distance;
+        }
+        return speed.isEmpty() ? "" : speed.equals("detenido") ? "Detenido" : "Va a " + speed;
+    }
+
+    /** 850 -> «850 m»; 1234 -> «1,2 km». Vacio si no se sabe. */
+    static String formatDistance(int meters) {
+        if (meters < 0) {
+            return "";
+        }
+        if (meters < 1000) {
+            return meters + " m";
+        }
+        long tenths = Math.round(meters / 100.0);
+        return tenths % 10 == 0
+            ? (tenths / 10) + " km"
+            : (tenths / 10) + "," + (tenths % 10) + " km";
+    }
+
     private String body(Job job, String status) {
         String updated = job.dataAt > 0
             ? "Actualizado a las " + new SimpleDateFormat("HH:mm", new Locale("es", "ES")).format(new Date(job.dataAt))

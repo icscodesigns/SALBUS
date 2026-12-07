@@ -98,11 +98,21 @@ final class ArrivalsClient {
         final String lineId;
         final int minutes;
         final boolean arriving;
+        /** Metros que le faltan al autobús hasta la parada; -1 si no se sabe. */
+        final int distanceMeters;
+        /** Velocidad del autobús en km/h; -1 si no se sabe. */
+        final int speedKmh;
 
         Arrival(String lineId, int minutes, boolean arriving) {
+            this(lineId, minutes, arriving, -1, -1);
+        }
+
+        Arrival(String lineId, int minutes, boolean arriving, int distanceMeters, int speedKmh) {
             this.lineId = lineId;
             this.minutes = minutes;
             this.arriving = arriving;
+            this.distanceMeters = distanceMeters;
+            this.speedKmh = speedKmh;
         }
     }
 
@@ -324,7 +334,7 @@ final class ArrivalsClient {
             boolean arriving = minutes <= 0
                 || (distance >= 0 && distance <= ARRIVING_DISTANCE_METERS && minutes <= ARRIVING_MAX_MINUTES);
 
-            result.arrivals.add(new Arrival(lineId, minutes, arriving));
+            result.arrivals.add(new Arrival(lineId, minutes, arriving, distance, speedToKmh(row.opt("speed"))));
         }
 
         if (result.arrivals.isEmpty()) {
@@ -332,6 +342,34 @@ final class ArrivalsClient {
         }
 
         return result;
+    }
+
+    /** Velocidad más alta que se da por buena (igual que MAX_SPEED_KMH en la web). */
+    private static final int MAX_SPEED_KMH = 130;
+
+    /**
+     * La fuente da la velocidad en m/s (número o texto, con punto o coma), lo
+     * mismo que lee speedToKmh en arrival-parser.ts. Devuelve km/h redondeados,
+     * o -1 si falta o no tiene sentido.
+     */
+    static int speedToKmh(Object value) {
+        double metersPerSecond;
+        if (value instanceof Number) {
+            metersPerSecond = ((Number) value).doubleValue();
+        } else if (value instanceof String && !((String) value).trim().isEmpty()) {
+            try {
+                metersPerSecond = Double.parseDouble(((String) value).trim().replace(',', '.'));
+            } catch (NumberFormatException error) {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+        if (Double.isNaN(metersPerSecond) || Double.isInfinite(metersPerSecond) || metersPerSecond < 0) {
+            return -1;
+        }
+        long kmh = Math.round(metersPerSecond * 3.6);
+        return kmh > MAX_SPEED_KMH ? -1 : (int) kmh;
     }
 
     /** "1234 m" -> 1234. Devuelve -1 si no se entiende. */

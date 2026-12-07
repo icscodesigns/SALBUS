@@ -2660,6 +2660,8 @@ function evaluateTrackingJob(job: TrackingJob, feed: StopFeed): void {
       updatedAt: new Date(feed.fetchedAt),
       stale: feed.status === 'throttled',
       stopsAway: describeStopsAway(trackingStopsAway(job)),
+      distanceMeters: followed?.distanceMeters,
+      speedKmh: followed?.speedKmh,
     })
   }
 }
