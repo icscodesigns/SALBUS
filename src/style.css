@@ -254,17 +254,19 @@ p {
   position: absolute;
   inset: -4px 0;
   will-change: transform;
-  animation: 0.82s cubic-bezier(0.65, 0, 0.35, 1) 0.08s both;
 }
 
+/* Shorthand COMPLETO en cada una, con su nombre: un `animation` sin nombre
+   seguido de `animation-name` aparte lo reduce el minificador a
+   `animation: none` y en la APK la linea salia entera desde el principio. */
 .splash-route-clip {
   overflow: hidden;
-  animation-name: splash-reveal;
+  animation: splash-reveal 0.82s cubic-bezier(0.65, 0, 0.35, 1) 0.08s both;
 }
 
 .splash-route-inner {
   inset: 4px 0;
-  animation-name: splash-reveal-counter;
+  animation: splash-reveal-counter 0.82s cubic-bezier(0.65, 0, 0.35, 1) 0.08s both;
 }
 
 /* Las paradas aparecen cuando la ventana llega a ellas (curva de la linea:

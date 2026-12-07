@@ -439,6 +439,12 @@ async function main() {
     /animation: splash-out 0\.32s ease 1\.45s forwards/.test(css),
     splashDuration?.[0] ?? 'no encontrada',
   )
+  // Un `animation:` sin nombre lo minifica Vite a `animation: none`: la linea
+  // de la carga salia entera en la APK. Cada una lleva su nombre en el shorthand.
+  check(
+    'la línea de la carga se descubre a la vez que los puntos (animación con nombre)',
+    /animation: splash-reveal 0\.82s/.test(css) && /animation: splash-reveal-counter 0\.82s/.test(css),
+  )
 
   section('5 · Puntualidad')
 
