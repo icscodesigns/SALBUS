@@ -461,14 +461,14 @@ public class BusTrackingService extends Service {
         }
 
         /**
-         * A cuantas paradas y por donde viene: «a 3 paradas · entre X e Y».
+         * A cuantas paradas esta: «a 3 paradas», sin nombres de paradas.
          * Lo mismo que trackingSummary en views.ts. Vacio si no consta o es viejo.
          */
         String summaryText(long now) {
             if (now - placedAt > ROUTE_FIX_MAX_AGE_MS) {
                 return "";
             }
-            return joinStopsCount(stopsCountText(placeKind, placeOffset, route.length), whereText(now));
+            return stopsSummary(stopsCountText(placeKind, placeOffset, route.length), whereText(now));
         }
     }
 
@@ -491,15 +491,15 @@ public class BusTrackingService extends Service {
         return offset == 1 ? "a 1 parada" : "a " + offset + " paradas";
     }
 
-    /** Copia de joinStopsCount (tracking-sweep.ts): si dicen lo mismo, una sola. */
-    static String joinStopsCount(String count, String where) {
-        if (count.isEmpty()) {
-            return where;
-        }
-        if (where.isEmpty() || where.equalsIgnoreCase(count)) {
+    /**
+     * Copia de stopsSummary (tracking-sweep.ts): solo a cuantas paradas esta,
+     * sin nombrar paradas. Sin recuento, lo que hay si no nombra ninguna.
+     */
+    static String stopsSummary(String count, String where) {
+        if (!count.isEmpty()) {
             return count;
         }
-        return count + " · " + where;
+        return where.startsWith("entre ") || where.startsWith("llegando a ") ? "" : where;
     }
 
     /**

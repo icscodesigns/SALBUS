@@ -59,7 +59,7 @@ import {
   capitalize,
   describePlacement,
   describeStopsCount,
-  joinStopsCount,
+  stopsSummary,
   matchAfter,
   stopsAwayOf,
   trackingRange,
@@ -255,12 +255,12 @@ export function trackingWhere(job: TrackingJob): string {
 }
 
 /**
- * «a 3 paradas · entre X e Y»: paradas y por dónde viene, para la notificación
- * de la web. La misma línea que escribe el servicio nativo (`joinStopsCount`).
+ * «a 3 paradas»: a cuántas paradas está, sin nombres de parada, para la
+ * notificación de la web. La misma línea que escribe el servicio nativo.
  */
 export function trackingSummary(job: TrackingJob): string {
   const live = trackingLive(job)
-  return live ? joinStopsCount(live.count, live.where) : ''
+  return live ? stopsSummary(live.count, live.where) : ''
 }
 
 /** Lo que sabe el panel de Seguir de un aviso: su ventana de paradas y dónde va su autobús. */
@@ -1072,11 +1072,7 @@ function renderTrackingBanner(tracking: TrackingJob): string {
   // la notificación, sin nombres de parada (eso queda para Seguir).
   const live = trackingLive(tracking)
   const placed = live !== null && live.placement !== null && live.placement.kind !== 'unknown'
-  // Sin recuento solo se dice lo que hay si no nombra ninguna parada
-  // («sin salir de cabecera», «ya ha pasado»).
-  const lead = !placed
-    ? ''
-    : live.count || (/^(entre|llegando a) /.test(live.where) ? '' : live.where)
+  const lead = placed ? stopsSummary(live.count, live.where) : ''
   const distance = placed && live.targetMeters !== null && live.stopsAway !== 0
     ? formatDistance(live.targetMeters)
     : ''

@@ -2585,12 +2585,15 @@ async function main() {
       const name = (index) => `P${index}`
       check('paradas del barrido real: entre P5 y P6 está a 3 paradas',
         count(p.kind, 8 - p.index, 8) === 'a 3 paradas'
-          && sweep.joinStopsCount(count(p.kind, 8 - p.index, 8), sweep.describePlacement(p, 8, name)) === 'a 3 paradas · entre P5 y P6')
-      check('una sola frase si las dos dicen lo mismo',
-        sweep.joinStopsCount('en tu parada', 'en tu parada') === 'en tu parada'
-          && sweep.joinStopsCount('más lejos de 6 paradas', 'más lejos de 6 paradas') === 'más lejos de 6 paradas'
-          && sweep.joinStopsCount('', 'sin salir de cabecera') === 'sin salir de cabecera'
-          && sweep.joinStopsCount('a 2 paradas', '') === 'a 2 paradas')
+          && sweep.stopsSummary(count(p.kind, 8 - p.index, 8), sweep.describePlacement(p, 8, name)) === 'a 3 paradas')
+      check('resumen: solo el número de paradas, nunca nombres de parada',
+        sweep.stopsSummary('en tu parada', 'en tu parada') === 'en tu parada'
+          && sweep.stopsSummary('más lejos de 6 paradas', 'más lejos de 6 paradas') === 'más lejos de 6 paradas'
+          && sweep.stopsSummary('a 1 parada', 'llegando a P7') === 'a 1 parada'
+          && sweep.stopsSummary('', 'sin salir de cabecera') === 'sin salir de cabecera'
+          && sweep.stopsSummary('', 'entre P5 y P6') === ''
+          && sweep.stopsSummary('', 'llegando a P7') === ''
+          && sweep.stopsSummary('a 2 paradas', '') === 'a 2 paradas')
 
       // Paridad web ↔ Java: se ejecutan las DOS implementaciones con los mismos
       // casos. Las funciones de Java se copian tal cual del servicio a un
@@ -2600,10 +2603,10 @@ async function main() {
         ['between', 0, 8], ['at', -1, 8], ['beyond', -1, 8], ['beyond', -1, 6], ['beyond', -1, 5], ['unknown', -1, 8],
       ]
       const joins = [['a 3 paradas', 'entre P5 y P6'], ['en tu parada', 'en tu parada'], ['', 'sin salir de cabecera'],
-        ['más lejos de 6 paradas', 'más lejos de 6 paradas'], ['a 1 parada', 'llegando a P7'], ['a 2 paradas', ''], ['', '']]
+        ['más lejos de 6 paradas', 'más lejos de 6 paradas'], ['a 1 parada', 'llegando a P7'], ['a 2 paradas', ''], ['', 'entre P5 y P6'], ['', 'llegando a P7'], ['', 'ya ha pasado'], ['', '']]
       const web = [
         ...cases.map(([kind, offset, before]) => count(kind, offset < 0 && kind !== 'at' && kind !== 'between' ? null : offset, before)),
-        ...joins.map(([c, w]) => sweep.joinStopsCount(c, w)),
+        ...joins.map(([c, w]) => sweep.stopsSummary(c, w)),
       ]
       const service = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', 'BusTrackingService.java'))
       const extract = (signature) => {
@@ -2617,11 +2620,11 @@ async function main() {
         return ''
       }
       const countJava = extract('static String stopsCountText(String kind, int offset, int stopsBefore)')
-      const joinJava = extract('static String joinStopsCount(String count, String where)')
+      const joinJava = extract('static String stopsSummary(String count, String where)')
       const windowJava = /private static final int ROUTE_WINDOW_STOPS = \d+;/.exec(service)?.[0] ?? ''
       check('el servicio nativo escribe las paradas con la misma regla',
         countJava !== '' && joinJava !== '' && windowJava !== ''
-          && service.includes('joinStopsCount(stopsCountText(placeKind, placeOffset, route.length), whereText(now))')
+          && service.includes('stopsSummary(stopsCountText(placeKind, placeOffset, route.length), whereText(now))')
           && service.includes('String where = job.summaryText(System.currentTimeMillis());'))
       const javaHome = process.env.JAVA_HOME
       const javaBin = javaHome ? path.join(javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java') : 'java'
@@ -2634,7 +2637,7 @@ async function main() {
         '  public static void main(String[] args) throws Exception {',
         '    java.io.PrintStream out = new java.io.PrintStream(System.out, true, "UTF-8");',
         ...cases.map(([kind, offset, before]) => `    out.println(stopsCountText("${kind}", ${offset}, ${before}));`),
-        ...joins.map(([c, w]) => `    out.println(joinStopsCount("${c}", "${w}"));`),
+        ...joins.map(([c, w]) => `    out.println(stopsSummary("${c}", "${w}"));`),
         '  }',
         '}',
       ].join('\n')
@@ -2665,7 +2668,7 @@ async function main() {
       const banner = /function renderTrackingBanner\(tracking: TrackingJob\): string \{[\s\S]*?\n\}/.exec(viewsSource)?.[0] ?? ''
       check('tarjeta de Inicio: «A N paradas» en pastilla delante de la distancia, sin nombres de parada',
         banner.indexOf('trk-pill is-count') >= 0 && banner.indexOf('trk-pill is-count') < banner.indexOf('<span class="trk-pill">')
-          && banner.includes("live.count || (/^(entre|llegando a) /.test(live.where) ? '' : live.where)")
+          && banner.includes("placed ? stopsSummary(live.count, live.where) : ''")
           && !banner.includes('live.where)}') && !/\.trk-pill \{[^}]*text-overflow/.test(styleSource)
           && /\.trk-pill \{[^}]*white-space: nowrap/.test(styleSource)
           && /\.trk-banner-pills \{[^}]*flex-wrap: wrap/.test(styleSource),

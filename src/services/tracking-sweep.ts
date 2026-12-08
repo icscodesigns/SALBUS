@@ -461,18 +461,16 @@ export function describeStopsCount(kind: PlacementKind, offset: number | null, s
 }
 
 /**
- * Las paradas y por dónde viene, en una línea: «a 3 paradas · entre X e Y».
- * Si las dos frases dicen lo mismo («en tu parada», «más lejos de 6 paradas»)
- * va una sola. Es lo que lleva la notificación tras los minutos.
+ * Lo que dicen los paneles abreviados y la notificación tras los minutos: solo
+ * a cuántas paradas está («a 3 paradas»), nunca el nombre de las paradas por
+ * las que va. Sin recuento se dice lo que hay solo si no nombra ninguna parada
+ * («sin salir de cabecera», «ya ha pasado»).
  */
-export function joinStopsCount(count: string, where: string): string {
-  if (!count) {
-    return where
-  }
-  if (!where || where.toLowerCase() === count.toLowerCase()) {
+export function stopsSummary(count: string, where: string): string {
+  if (count) {
     return count
   }
-  return `${count} · ${where}`
+  return /^(entre|llegando a) /.test(where) ? '' : where
 }
 
 /** Primera letra en mayúscula («a 3 paradas» → «A 3 paradas»). */
