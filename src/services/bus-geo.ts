@@ -206,6 +206,11 @@ export interface TrackingRow {
   /** El autobús está en esta parada o entre ella y la siguiente. */
   isBusHere: boolean
   isTarget: boolean
+  /**
+   * En las paradas por las que el autobús seguido ya ha pasado: metros que le
+   * faltan al SIGUIENTE autobús que viene hacia ella. `null` si no se sabe.
+   */
+  nextMeters: number | null
 }
 
 export interface TrackingWindow {
@@ -243,6 +248,13 @@ export function trackingWindow(
    * posición: así siempre hay distancias que enseñar.
    */
   metersToTarget: number | null = null,
+  /**
+   * Los demás autobuses de la línea (posición y rumbo), y lo que la fuente dice
+   * que le falta al siguiente hasta tu parada. Con ellos, las paradas que el
+   * seguido ya ha dejado atrás dicen a cuánto está el que viene detrás.
+   */
+  others: Array<GeoPoint & { bearing: number | null }> = [],
+  nextMetersToTarget: number | null = null,
 ): TrackingWindow {
   const track = buildTrack(stops)
   const alongs = distancesAlong(track, stops, 0).map((item) => item.meters)
@@ -278,6 +290,40 @@ export function trackingWindow(
     }
   }
 
+  // Los que vienen detrás del seguido, situados sobre el mismo recorrido y en
+  // el mismo sentido. Solo se mira el tramo anterior al seguido: en una
+  // circular el que va por delante en la vuelta siguiente no cuenta.
+  const behind: number[] = []
+  if (busAlong !== null) {
+    for (const other of others) {
+      const projection = projectOnTrack(track, other, busAlong)
+      if (!projection || projection.offset > ON_ROUTE_METERS) {
+        continue
+      }
+      if (other.bearing !== null && bearingDelta(other.bearing, projection.segmentBearing) > SAME_WAY_DEGREES) {
+        continue
+      }
+      if (projection.along < busAlong - AT_STOP_METERS) {
+        behind.push(projection.along)
+      }
+    }
+    if (behind.length === 0 && nextMetersToTarget !== null && Number.isFinite(nextMetersToTarget)) {
+      const along = targetAlong - Math.max(0, nextMetersToTarget)
+      if (along < busAlong - AT_STOP_METERS) {
+        behind.push(Math.max(0, along))
+      }
+    }
+  }
+  const nextTo = (stopAlong: number): number | null => {
+    let best: number | null = null
+    for (const along of behind) {
+      if (along <= stopAlong + AT_STOP_METERS && (best === null || along > best)) {
+        best = along
+      }
+    }
+    return best === null ? null : Math.round(stopAlong - best)
+  }
+
   const first = Math.max(0, targetIndex - before)
   const last = Math.min(stops.length - 1, targetIndex + after)
   const rows: TrackingRow[] = []
@@ -288,6 +334,7 @@ export function trackingWindow(
       meters: busAlong === null ? null : Math.round(alongs[index] - busAlong),
       isBusHere: busIndex === index,
       isTarget: index === targetIndex,
+      nextMeters: busAlong !== null && alongs[index] < busAlong - AT_STOP_METERS ? nextTo(alongs[index]) : null,
     })
   }
 

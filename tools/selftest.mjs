@@ -90,6 +90,9 @@ async function main() {
     'routing.ts',
     'streets.ts',
     'bus-position.ts',
+    'bus-geo.ts',
+    'tracking-feed.ts',
+    'tracking-sweep.ts',
     'traffic-cuts.ts',
     'gtfs-feed.ts',
     'map-layers.ts',
@@ -1994,7 +1997,31 @@ async function main() {
       check('la animacion de inicio se retira a la vez en CSS y en main.ts (1,45 s)',
         /animation: splash-out 0\.32s ease 1\.45s forwards/.test(css)
           && mainSource.includes('const SPLASH_MS = 1_450')
-          && mainSource.includes('Math.max(0, SPLASH_MS - elapsed)'))
+          && mainSource.includes('Math.max(0, SPLASH_MS - (performance.now() - go))'))
+      const html = await readSource(path.join(projectRoot, 'index.html'))
+      check('la animacion de inicio arranca cuando la WebView ya pinta fotogramas (y a los 1,5 s si no)',
+        html.includes("document.documentElement.classList.add('splash-go')")
+          && html.includes('requestAnimationFrame(function () { requestAnimationFrame(go) })')
+          && html.includes('setTimeout(go, 1500)')
+          && /html:not\(\.splash-go\) \.splash:not\(\.is-done\),[\s\S]{0,120}animation-play-state: paused/.test(css))
+      check('la app no se pinta detras de la pantalla de carga hasta que esta empieza a irse',
+        /#app \{\s*animation: app-reveal 0\.01s step-end 1\.45s both;/.test(css)
+          && /@keyframes app-reveal \{\s*from \{ visibility: hidden; \}/.test(css)
+          && css.includes('body:has(> .splash.is-done) #app'))
+      {
+        const pickerSource = await readSource(path.join(projectRoot, 'src', 'picker.ts'))
+        check('«Avisarme del próximo bus»: el campo Autobús enseña también el tiempo de ahora',
+          pickerSource.includes('spec.hintInValue && selected.hint')
+            && pickerSource.includes('class="picker-value-hint" data-key="hint-')
+            && /label: `\$\{skip \+ 1\}º autobús disponible`/.test(viewsSource)
+            && viewsSource.includes('hintInValue: true')
+            && /\.picker-value-hint \{[\s\S]{0,400}white-space: nowrap/.test(css))
+        check('con la hoja abierta, su parada se mantiene al día',
+          mainSource.includes("state.sheet?.kind === 'pick-line' && state.sheet.purpose === 'tracking'")
+            && mainSource.includes('add(state.sheet.stopId, FRESHNESS.focused'))
+      }
+      check('la pantalla de carga no es una capa a pantalla completa durante la animacion',
+        !/\.splash \{[^}]*will-change: opacity/.test(css))
     }
 
     // Ubicacion: se lleva a quien mira hasta donde se activa.
@@ -2066,8 +2093,10 @@ async function main() {
         && mainSource.includes("refreshIntervalMs('trackingBuses')"))
     // La ventana es la misma mire quien mire: lo que cambia es hasta donde se
     // llega dentro de ella. Fuera de la pestana se corta al encontrarlo.
-    check('el servicio nativo ya no recibe paradas que rastrear',
-      /function trackingRouteStops\(_job: TrackingJob\): string\[\] \{[\s\S]{0,300}return \[\]/.test(mainSource))
+    check('el servicio recibe las 6 paradas anteriores (con nombre) y la siguiente',
+      mainSource.includes('direction.stops.slice(Math.max(0, targetIndex - TRACKING_STOPS_BEFORE), targetIndex).reverse()')
+        && mainSource.includes('...trackingRouteStops(job),')
+        && mainSource.includes("nextStopId: next?.stopId ?? ''"))
     check('salir de la pestaña Seguir ya no pausa nada',
       !mainSource.includes('pauseFollows'))
   }
@@ -2163,31 +2192,36 @@ async function main() {
         return match ? Number(match[1].replace(/_/g, '')) : null
       }
 
-      check('el servicio mira la misma ventana que la web',
-        constant('ROUTE_WINDOW_STOPS') === ROUTE_WINDOW_STOPS,
-        `java ${constant('ROUTE_WINDOW_STOPS')} vs web ${ROUTE_WINDOW_STOPS}`)
-      check('deja de buscar a los mismos minutos',
-        constant('ROUTE_SCAN_MAX_MINUTES') === ROUTE_SCAN_MAX_MINUTES)
-      check('el servicio recorre la ventana entera, sin recortarla por minutos',
-        /int depth = job\.route\.length;/.test(service)
-          && !service.includes('MINUTES_PER_STOP'))
+      const sweepModule = await import(pathToUrl(path.join(build, 'tracking-sweep.js')))
+      check('el servicio mira las mismas 6 paradas que la web',
+        constant('ROUTE_WINDOW_STOPS') === sweepModule.TRACKING_STOPS_BEFORE,
+        `java ${constant('ROUTE_WINDOW_STOPS')} vs web ${sweepModule.TRACKING_STOPS_BEFORE}`)
+      check('misma pausa entre peticiones del barrido (1 s) y mismo margen por tiempos',
+        constant('SWEEP_GAP_MS') === sweepModule.SWEEP_GAP_MS && sweepModule.SWEEP_GAP_MS === 1000
+          && constant('TIME_MATCH_TOLERANCE') === sweepModule.TIME_MATCH_TOLERANCE)
+      check('el servicio barre la siguiente, luego la tuya y luego hacia atrás',
+        /after = cycle\.get\(job\.nextStop\);[\s\S]{0,600}cycle\.get\(job\.stopId, SWEEP_GAP_MS\)/.test(service)
+          && service.includes('cycle.get(job.route[index], SWEEP_GAP_MS)'))
+      void ROUTE_WINDOW_STOPS
+      void ROUTE_SCAN_MAX_MINUTES
       check('olvida la localización a la vez que la web',
         constant('ROUTE_FIX_MAX_AGE_MS') === ROUTE_FIX_MAX_AGE_MS)
-      check('usa el mismo umbral de "el autobús está aquí"',
-        /arrival\.arriving \|\| arrival\.minutes <= 1/.test(service) && AT_STOP_MINUTES === 1)
+      check('usa el mismo umbral de "el autobús está aquí": llegando según la fuente',
+        service.includes('if (previous.arriving) {')
+          && sweepModule.isAtStop({ arriving: true, minutes: 3 }) && !sweepModule.isAtStop({ arriving: false, minutes: 0 }))
+      void AT_STOP_MINUTES
 
       // La busqueda va de la parada mas cercana hacia atras y se queda con la
       // primera que lo tenga: siendo la mas cercana de las que lo tienen, es la
       // mas avanzada. Ese orden es lo que la hace barata.
       check('el servicio busca desde la parada más cercana hacia atrás',
-        service.includes('found = index + 1;')
-          && service.includes('job.stopsAway = found;')
-          && service.includes('if (atStop && (found < 0 || runOpen))')
-          && service.includes('for (int index = 0; index < depth; index += 1)'))
+        service.includes('for (int index = 0; index < job.route.length; index += 1)')
+          && service.includes('offset = index + 1;')
+          && service.includes('job.stopsAway = Math.max(0, offset);'))
       // Y sale en cuanto lo encuentra... salvo con la pantalla Seguir delante,
       // que dibuja las ocho paradas y por tanto las necesita todas.
-      check('sin nadie mirando el recorrido, la búsqueda para en el autobús',
-        /if \(!watching\) \{\s*\n\s*break;/.test(service))
+      check('la búsqueda para al detectar al autobús y una parada más',
+        /kind = "between";\s*\n\s*offset = index \+ 1;\s*\n\s*\}\s*\n\s*break;/.test(service))
       check('mirando el recorrido se barre la ventana entera',
         service.includes('boolean watching = routeWatch;')
           && service.includes('static void setRouteWatch(boolean watching)'))
@@ -2195,8 +2229,9 @@ async function main() {
       // permite dibujar el recorrido sin pedir una sola consulta mas.
       // Parada a parada, en cuanto se sabe: agrupado al final del barrido, el
       // recorrido dibujado se quedaba quince segundos inmovil.
-      check('el servicio comparte lo que ve en cada parada',
-        service.includes('plugin.emitRouteUpdate(job.id, job.lineId, one)')
+      check('el servicio comparte lo que ve en cada parada y dónde sitúa al autobús',
+        service.includes('emitSweepStop(job, false, index + 1, job.route[index], result);')
+          && service.includes('plugin.emitRouteDone(job.id, job.lineId, kind,')
           && plugin.includes('notifyListeners("routeUpdate", payload)'))
       // Y ademas cuenta por donde VA, que es lo unico que puede encender el
       // punto de estado de cada parada mientras el servicio tiene la cola.
@@ -2208,11 +2243,12 @@ async function main() {
         mainSourceForUpdates.includes("BusTracking.addListener('routeProgress'")
           && /routeProgress[\s\S]{0,700}state\.stopSync\[stopId\] = 'queued'/.test(mainSourceForUpdates)
           && /routeProgress[\s\S]{0,900}state\.stopSync\[update\.loading\] = 'loading'/.test(mainSourceForUpdates))
-      check('la web integra ese barrido en su propia cache',
+      check('la web guarda ese barrido y usa la colocación del servicio',
         mainSourceForUpdates.includes("BusTracking.addListener('routeUpdate'")
-          && /routeUpdate[\s\S]{0,900}state\.feeds\[stop\.stopId\] = \{/.test(mainSourceForUpdates))
-      check('un bloqueo de la fuente no adelanta al autobús',
-        /STATUS_THROTTLED[\s\S]{0,200}?break;/.test(
+          && mainSourceForUpdates.includes('sweep.progress[index] = {')
+          && mainSourceForUpdates.includes('placementFrom(sweep.progress, direction.stops.length, targetIndex, job.skip, update.placement)'))
+      check('un bloqueo de la fuente corta el barrido',
+        /STATUS_THROTTLED[\s\S]{0,700}?break;/.test(
           service.slice(service.indexOf('private void sweepRoute'))))
 
       check('al pasar un autobús se olvida dónde estaba',
@@ -2318,7 +2354,7 @@ async function main() {
           /export const MAX_TRACKING_SKIP = (\d+)/.exec(await readSource(path.join(projectRoot, 'src', 'state.ts')))?.[1]
             === /public static final int MAX_SKIP = (\d+);/.exec(serviceSource)?.[1])
         check('«Siguiente bus» vuelve a seguir al próximo',
-          serviceSource.includes('String.join(",", job.route), job.directionKey, "0");')
+          serviceSource.includes('String.join(",", job.route), job.directionKey, "0",')
             && mainSource.includes('    job.skip = 0\n'))
       }
 
@@ -2328,9 +2364,32 @@ async function main() {
 
       // Una sola implementacion de la regla: dos situarian el mismo autobus en
       // dos sitios distintos con los mismos datos delante.
-      check('el panel y el recuento comparten el cálculo por posición',
-        viewsSource.includes('return trackingLive(job)?.window.stopsAway ?? null')
-          && viewsSource.includes('trackingWindow(stops, targetIndex, bus, 5, 3, fromSource)'))
+      check('el panel y el recuento comparten el barrido',
+        viewsSource.includes('return trackingLive(job)?.stopsAway ?? null')
+          && viewsSource.includes('stopsAway: placement ? stopsAwayOf(placement, targetIndex) : null'))
+      check('el panel ya no proyecta posiciones GPS sobre el recorrido',
+        !viewsSource.includes('trackingWindow(') && !viewsSource.includes('lineFix('))
+
+      // Paradas que el seguido ya ha dejado atrás: dicen a cuánto está el
+      // siguiente autobús, no a cuánto queda atrás el que ya pasó.
+      {
+        const geo = await import(pathToUrl(path.join(build, 'bus-geo.js')))
+        // Recorrido recto hacia el este, una parada cada ~500 m.
+        const line = [0, 1, 2, 3, 4, 5, 6].map((i) => ({ stopId: 'S' + i, lat: 40.96, lon: -5.70 + i * 0.006 }))
+        const busA = { lat: 40.96, lon: -5.70 + 4.5 * 0.006 }
+        const busB = { lat: 40.96, lon: -5.70 + 1.5 * 0.006, bearing: 90 }
+        const contrario = { lat: 40.96, lon: -5.70 + 2.5 * 0.006, bearing: 270 }
+        const win = geo.trackingWindow(line, 6, busA, 6, 0, null, [busB, contrario])
+        const row = (id) => win.rows.find((item) => item.stopId === id)
+        check('parada ya pasada: distancia del siguiente autobús',
+          row('S3').nextMeters > 600 && row('S3').nextMeters < 900
+            && row('S2').nextMeters > 100 && row('S2').nextMeters < 400
+            && row('S1').nextMeters === null && row('S5').nextMeters === null,
+          JSON.stringify(win.rows.map((item) => [item.stopId, item.meters, item.nextMeters])))
+        const fallback = geo.trackingWindow(line, 6, busA, 6, 0, null, [], 2000)
+        check('sin posiciones, el siguiente se sitúa con la distancia de la consulta',
+          fallback.rows.find((item) => item.stopId === 'S4').nextMeters > 0)
+      }
 
       // Con el servicio vivo el rastreo es suyo: hacerlo dos veces seria el
       // doble de peticiones y dos recuentos capaces de discrepar.
@@ -2341,8 +2400,243 @@ async function main() {
       check('un aviso en pausa no arrastra su última localización',
         mainSource.includes('delete state.trackingStopsAway[id]'))
       check('la notificación de la web también dice por dónde viene',
-        mainSource.includes('stopsAway: describeStopsAway(trackingStopsAway(job))'))
+        mainSource.includes('stopsAway: trackingWhere(job),'))
     }
+  }
+
+  section('12 bis · Seguimiento por barrido de paradas (solo datos de la fuente)')
+
+  {
+    const feedModule = await import(pathToUrl(path.join(build, 'tracking-feed.js')))
+    const { mergeServiceArrival } = feedModule
+    const at = Date.UTC(2026, 11, 8, 12, 30, 0)
+    const existing = {
+      stopId: '196', stopName: 'Avda. de los Maristas', status: 'ok', fetchedAt: at - 30_000, message: null,
+      arrivals: [
+        { stopId: '196', lineId: '14', minutesUntil: 1, status: 'scheduled', estimatedClock: '13:31', observedAt: at - 30_000 },
+        { stopId: '196', lineId: '9', minutesUntil: 6, status: 'scheduled', estimatedClock: '13:36', observedAt: at - 30_000 },
+      ],
+    }
+    const base = { stopId: '196', lineId: '14', arriving: false, at }
+
+    const sinPaso = mergeServiceArrival(existing, { ...base, minutes: -1, status: 'ok' })
+    check('«Sin paso previsto» del servicio: la línea no sale como llegada (ni «LLEGANDO»)',
+      !sinPaso.arrivals.some((item) => item.lineId === '14') && sinPaso.arrivals.some((item) => item.lineId === '9'),
+      JSON.stringify(sinPaso.arrivals))
+    const vacia = mergeServiceArrival(existing, { ...base, minutes: -1, status: 'empty' })
+    check('parada vacía: sin llegada de la línea',
+      !vacia.arrivals.some((item) => item.lineId === '14'))
+    for (const status of ['throttled', 'error']) {
+      const kept = mergeServiceArrival(existing, { ...base, minutes: -1, status })
+      check(`${status}: se conservan las llegadas anteriores y su hora`,
+        kept.arrivals.some((item) => item.lineId === '14' && item.minutesUntil === 1) && kept.fetchedAt === existing.fetchedAt)
+    }
+    const conMinutos = mergeServiceArrival(existing, { ...base, minutes: 5, status: 'ok', line: [{ minutes: 5, arriving: false }, { minutes: 14, arriving: false }] })
+    const clock = (minutes) => new Date(at + minutes * 60_000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
+    const line14 = conMinutos.arrivals.filter((item) => item.lineId === '14')
+    check('con minutos: llegadas en orden y con su hora',
+      line14.length === 2 && line14[0].minutesUntil === 5 && line14[1].minutesUntil === 14
+        && line14[0].estimatedClock === clock(5) && conMinutos.arrivals.some((item) => item.lineId === '9'),
+      JSON.stringify(line14))
+    const llegando = mergeServiceArrival(undefined, { ...base, minutes: 0, arriving: true, status: 'ok' })
+    check('llegando: estado «arriving»', llegando.arrivals[0]?.status === 'arriving')
+    const mainSource = await readSource(path.join(projectRoot, 'src', 'main.ts'))
+    check('el listener del servicio usa la misma regla',
+      mainSource.includes('state.feeds[update.stopId] = mergeServiceArrival(state.feeds[update.stopId], update)')
+        && !mainSource.includes('minutesUntil: Math.max(0, update.minutes)'))
+  }
+
+  {
+    const sweep = await import(pathToUrl(path.join(build, 'tracking-sweep.js')))
+    const row = (vehicleId, minutes, arriving = false, distanceMeters = minutes * 400) => ({ vehicleId, minutes, arriving, distanceMeters })
+    const ok = (...rows) => ({ status: 'ok', rows })
+    const empty = { status: 'empty', rows: [] }
+    // Sentido de 12 paradas (0..11), tu parada la 8: ventana 2..9.
+    const run = async (byIndex, options = {}) => {
+      const asked = []
+      const result = await sweep.runSweep({
+        stopCount: options.stopCount ?? 12,
+        targetIndex: options.targetIndex ?? 8,
+        skip: options.skip ?? 0,
+        strategy: options.strategy ?? 'auto',
+        sleep: async () => {},
+        fetchStop: async (index) => {
+          asked.push(index)
+          return byIndex[index] ?? empty
+        },
+      })
+      return { ...result, asked }
+    }
+
+    check('orden: la siguiente, la tuya y hacia atrás hasta 6',
+      sweep.sweepOrder(12, 8).join() === '9,8,7,6,5,4,3,2'
+        && sweep.sweepOrder(12, 2).join() === '3,2,1,0'
+        && sweep.sweepOrder(12, 11).join() === '11,10,9,8,7,6,5')
+    check('ventana: 6 antes y 1 después (si existen)',
+      JSON.stringify(sweep.trackingRange(12, 8)) === '{"first":2,"last":9}'
+        && JSON.stringify(sweep.trackingRange(12, 11)) === '{"first":5,"last":11}')
+
+    {
+      // El bus V viene a tu parada; la 5 ya no lo espera: está entre la 5 y la 6.
+      const r = await run({ 9: ok(row('V', 7)), 8: ok(row('V', 5)), 7: ok(row('V', 3)), 6: ok(row('V', 2)), 5: ok(row('W', 12)) })
+      check('por vehículo: entre la última parada que ya no lo espera y la siguiente',
+        r.located.placement.kind === 'between' && r.located.placement.index === 5 && r.located.placement.method === 'vehicle',
+        JSON.stringify(r.located.placement))
+      check('se para al detectarlo y una parada más', r.asked.join() === '9,8,7,6,5', r.asked.join())
+      check('stopsAway entre paradas cuenta hasta tu parada', sweep.stopsAwayOf(r.located.placement, 8) === 3)
+      const rows = sweep.trackingRows(2, 9, 8, r.located.placement, sweep.matchAfter(r.results.get(9), r.located.placement, r.located.placement.matched[8]))
+      check('filas: «pasado» sin metros detrás del bus, metros de la fuente delante',
+        rows.filter((item) => item.index <= 5).every((item) => item.state === 'passed' && item.meters === null)
+          && rows.find((item) => item.index === 6).meters === 800 && rows.find((item) => item.index === 8).meters === 2000
+          && rows.find((item) => item.index === 9).meters === 2800,
+        JSON.stringify(rows))
+      check('filas: minutos de la fuente en cada parada por delante, ninguno en las pasadas',
+        rows.filter((item) => item.index <= 5).every((item) => item.minutes === null)
+          && rows.find((item) => item.index === 6).minutes === 2 && rows.find((item) => item.index === 7).minutes === 3
+          && rows.find((item) => item.index === 8).minutes === 5,
+        JSON.stringify(rows.map((item) => [item.index, item.minutes])))
+      {
+        // Barrido en curso: solo han respondido la siguiente (9), tu parada (8) y la 7.
+        const partial = { 9: r.results.get(9), 8: ok(row('V', 6, false, 1900)), 7: ok(row('V', 4, false, 1200)) }
+        const base = sweep.trackingRows(2, 9, 8, null, null)
+        const first = sweep.progressRows(base, partial, 8, 2, 9, 0, false)
+        check('progresivo, primera vez: lo que ha respondido se enseña ya y el resto queda en carga',
+          first.find((item) => item.index === 8).minutes === 6 && first.find((item) => item.index === 7).meters === 1200
+            && !first.find((item) => item.index === 7).loading
+            && first.filter((item) => item.index <= 6).every((item) => item.loading),
+          JSON.stringify(first))
+        const later = sweep.progressRows(rows, partial, 8, 2, 9, 0, true)
+        check('progresivo con barrido anterior: actualiza lo que llega y deja lo demás como estaba',
+          later.find((item) => item.index === 8).minutes === 6 && later.find((item) => item.index === 6).meters === 800
+            && later.every((item) => !item.loading),
+          JSON.stringify(later))
+        check('progresivo sin nada aún: todo en carga la primera vez, nada en carga después',
+          sweep.progressRows(base, {}, 8, 2, 9, 0, false).every((item) => item.loading)
+            && sweep.progressRows(rows, {}, 8, 2, 9, 0, true).every((item) => !item.loading))
+      }
+      check('filas: sin dato de la fuente no se ponen minutos',
+        sweep.trackingRows(2, 9, 8, null, null).every((item) => item.minutes === null))
+      check('icono a media altura entre las dos paradas', sweep.busSlot(r.located.placement, 2) === 7)
+    }
+
+    {
+      const r = await run({ 9: ok(row('V', 4)), 8: ok(row('V', 3)), 7: ok(row('V', 1)), 6: ok(row('V', 0, true, 90)), 5: empty })
+      check('llegando a una parada: el icono va EN la parada',
+        r.located.placement.kind === 'at' && r.located.placement.index === 6 && sweep.busSlot(r.located.placement, 2) === 8)
+      check('texto igual que la notificación',
+        sweep.describePlacement(r.located.placement, 8, (index) => `P${index}`) === 'llegando a P6')
+    }
+
+    {
+      const r = await run({ 9: ok(row('V', 4)), 8: ok(row('V', 1, true, 120)), 7: ok(row('W', 16)) })
+      check('en tu parada', r.located.placement.kind === 'at' && r.located.placement.index === 8
+        && sweep.describePlacement(r.located.placement, 8, () => '') === 'en tu parada')
+    }
+
+    {
+      const all = {}
+      for (let index = 2; index <= 9; index += 1) all[index] = ok(row('V', 30 - index))
+      const r = await run(all)
+      check('si las 6 anteriores lo esperan: más allá de 6 paradas, sin seguir buscando',
+        r.located.placement.kind === 'beyond' && r.asked.length === 8
+          && sweep.describePlacement(r.located.placement, 8, () => '') === 'más allá de 6 paradas')
+      const head = await run({ 3: ok(row('V', 9)), 2: ok(row('V', 7)), 1: ok(row('V', 5)), 0: ok(row('V', 4, false, 30)) }, { targetIndex: 2 })
+      check('cerca de la cabecera: «sin salir de cabecera»',
+        head.located.placement.kind === 'beyond'
+          && sweep.describePlacement(head.located.placement, 2, () => '') === 'sin salir de cabecera')
+    }
+
+    {
+      // Caso real (línea 5, parada 314, 2026-12-08): la fuente seguía listando
+      // el bus en la parada 136 con -106 m; el GPS lo tenía en la 137.
+      const r = await run({ 9: ok(row('189', 2, false, 941)), 8: ok(row('189', 1, false, 616)), 7: ok(row('189', 0, true, 251)),
+        6: ok(row('189', 0, true, 64)), 5: ok(row('189', 0, true, -106)), 4: empty })
+      check('distancia negativa: esa parada ya la ha pasado aunque la fuente lo liste',
+        r.located.placement.kind === 'at' && r.located.placement.index === 6 && r.asked.join() === '9,8,7,6,5',
+        JSON.stringify(r.located.placement))
+      const parado = await run({ 9: ok(row('190', 4, false, 1089)), 8: ok(row('190', 0, true, -19)), 7: empty })
+      check('unos metros negativos son el GPS de un bus parado en la parada',
+        parado.located.placement.kind === 'at' && parado.located.placement.index === 8)
+      const pasado = await run({ 9: ok(row('V', 1, true, 150), row('W', 12)), 8: ok(row('V', 0, true, -80), row('W', 10)), 7: ok(row('W', 8)), 6: ok(row('W', 6)), 5: ok(row('X', 30)) })
+      check('el que acaba de pasar tu parada no es el seguido: se sigue al siguiente',
+        pasado.located.placement.vehicleId === 'W' && pasado.located.placement.kind === 'between' && pasado.located.placement.index === 5,
+        JSON.stringify(pasado.located.placement))
+      const parser = await import(pathToUrl(path.join(build, 'arrival-parser.js')))
+      const feed = parser.parseStopFeed('136', JSON.stringify({ data: [{ lineCode: '5', distance: '-106', expectedArrival: new Date(Date.now() + 10_000).toISOString(), vehicleId: '189' }] }))
+      const rows = sweep.rowsFromArrivals(feed.arrivals, '5')
+      check('el parser conserva la distancia negativa solo para el seguimiento',
+        feed.arrivals[0]?.distanceMeters === undefined && feed.arrivals[0]?.pastStopMeters === 106 && rows[0]?.distanceMeters === -106,
+        JSON.stringify(feed.arrivals[0]))
+      const service = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', 'BusTrackingService.java'))
+      const client = await readSource(path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'icuas', 'salbus', 'ArrivalsClient.java'))
+      check('el servicio usa el mismo umbral de «ya pasada» y lee el signo',
+        new RegExp(`PASSED_METERS = ${sweep.PASSED_METERS};`).test(service)
+          && service.includes('for (ArrivalsClient.Arrival row : comingRows(rows))')
+          && client.includes('return negative ? -meters : meters;'))
+    }
+
+    {
+      // Sin número de vehículo: se reconoce por los tiempos.
+      const r = await run({ 9: ok(row(null, 7)), 8: ok(row(null, 5)), 7: ok(row(null, 3)), 6: ok(row(null, 1, true, 100)), 5: ok(row(null, 11)) })
+      check('sin vehicleId: por tiempos (el salto de minutos delata la parada ya pasada)',
+        r.located.placement.method === 'time' && r.located.placement.kind === 'at' && r.located.placement.index === 6,
+        JSON.stringify(r.located.placement))
+    }
+
+    {
+      // Dos buses seguidos de la línea: V (el tuyo) y W detrás.
+      const r = await run({ 9: ok(row('V', 7), row('W', 17)), 8: ok(row('V', 5), row('W', 15)), 7: ok(row('V', 3), row('W', 13)), 6: ok(row('W', 11)) })
+      check('dos buses seguidos: no confunde al de detrás',
+        r.located.placement.kind === 'between' && r.located.placement.index === 6)
+      const second = await run({ 9: ok(row('V', 7), row('W', 17)), 8: ok(row('V', 5), row('W', 15)), 7: ok(row('V', 3), row('W', 13)), 6: ok(row('W', 11)), 5: ok(row('W', 9)), 4: ok(row('W', 7)), 3: ok(row('W', 5)), 2: ok(row('W', 3)) }, { skip: 1 })
+      check('«Saltar»: sigue al segundo por su vehículo', second.located.placement.kind === 'beyond' && second.located.placement.vehicleId === 'W')
+    }
+
+    {
+      const r = await run({ 9: ok(row('V', 7)), 8: ok(row('V', 5)), 7: { status: 'throttled', rows: [] }, 6: ok(row('V', 1)) })
+      check('un 429 corta el barrido y no se afirma nada', r.located.placement.kind === 'unknown' && r.asked.join() === '9,8,7')
+      const first = await run({ 9: { status: 'throttled', rows: [] } })
+      check('un 429 en la primera petición corta todo', first.asked.join() === '9' && first.located.placement.reason === 'cut')
+      const none = await run({ 9: ok(row('V', 3)), 8: empty })
+      check('sin paso previsto en tu parada: dos peticiones y nada que situar',
+        none.located.placement.reason === 'no-bus' && none.asked.join() === '9,8')
+    }
+
+    {
+      const results = { 8: ok(row('V', 5)), 7: ok(row('V', 3)), 6: ok(row('X', 30)) }
+      const agree = sweep.placementFrom(results, 12, 8, 0, { kind: 'between', offset: 2 })
+      const native = sweep.placementFrom(results, 12, 8, 0, { kind: 'at', offset: 1 })
+      check('la pestaña usa la colocación del servicio (la de la notificación)',
+        agree.kind === 'between' && agree.index === 6 && native.kind === 'at' && native.index === 7 && native.matched[7]?.minutes === 3)
+      const rows = sweep.rowsFromArrivals([
+        { lineId: '14', minutesUntil: 4, status: 'scheduled', distanceMeters: 900, vehicleId: '179' },
+        { lineId: '9', minutesUntil: 2, status: 'arriving' },
+        { lineId: '14', minutesUntil: 1, status: 'arriving' },
+      ], '14')
+      check('filas a partir de las llegadas de la app',
+        rows.length === 2 && rows[0].arriving && rows[0].vehicleId === null && rows[1].vehicleId === '179' && rows[1].distanceMeters === 900)
+    }
+
+    const viewsSource = await readSource(path.join(projectRoot, 'src', 'views.ts'))
+    const styleSource = await readSource(path.join(projectRoot, 'src', 'style.css'))
+    check('un solo icono que se desplaza con transform y respeta movimiento reducido',
+      viewsSource.includes('data-key="trk-bus" data-morph="skip"')
+        && /\.trk-bus-float \{[\s\S]{0,300}transition: transform/.test(styleSource)
+        && /prefers-reduced-motion: reduce\)[\s\S]{0,400}\.trk-bus-float \{ transition: opacity/.test(styleSource))
+    check('cada parada pinta los minutos de la fuente bajo la distancia, sin cortarse',
+      viewsSource.includes('<span class="trk-eta" data-key="e-') && viewsSource.includes('function trackingRowEta(')
+        && /\.trk-eta \{[\s\S]{0,200}font-size/.test(styleSource)
+        && /\.trk-dist \{[\s\S]{0,300}white-space: nowrap/.test(styleSource))
+    check('cada dato entra con animación de transform/opacity y no se re-anima si no cambia',
+      viewsSource.includes('data-key="v-${esc(text)}"')
+        && /@keyframes trk-val-in \{\s*from \{ opacity: 0; transform: translateY/.test(styleSource)
+        && /prefers-reduced-motion: reduce\)[\s\S]{0,900}\.trk-val, \.trk-eta \{ animation: trk-fade/.test(styleSource))
+    check('primera vez: barras de carga en lugar de datos, sin animar propiedades de layout',
+      viewsSource.includes('class="trk-skel"') && /\.trk-skel::after \{[\s\S]{0,300}transform: translateX/.test(styleSource))
+    check('pie del panel: pastillas breves (estado, antigüedad, autobús) que pueden repartirse en filas',
+      viewsSource.includes('trk-foot-pill is-live') && viewsSource.includes('Bus #')
+        && /\.trk-foot \{[\s\S]{0,200}flex-wrap: wrap/.test(styleSource)
+        && /\.trk-foot-pill \{[\s\S]{0,400}white-space: nowrap/.test(styleSource))
   }
 
   section('13 · Widget de accesos directos')

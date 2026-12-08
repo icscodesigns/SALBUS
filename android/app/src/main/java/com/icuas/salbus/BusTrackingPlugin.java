@@ -88,7 +88,10 @@ public class BusTrackingPlugin extends Plugin {
                         String.valueOf(job.optInt("busesSeen", 0)),
                         joinStops(job.optJSONArray("routeStops")),
                         clean(job.optString("directionKey", "")),
-                        String.valueOf(job.optInt("skip", 0))));
+                        String.valueOf(job.optInt("skip", 0)),
+                        clean(job.optString("nextStopId", "")).replace(",", ""),
+                        clean(job.optString("nextStopName", "")),
+                        joinNames(job.optJSONArray("routeNames"))));
                 }
             } catch (Exception error) {
                 call.reject("Lista de avisos no valida: " + error.getMessage());
@@ -384,13 +387,41 @@ public class BusTrackingPlugin extends Plugin {
      * segundos es justo lo que la bloquea—, asi que sin esto el recorrido salia
      * con siete rayas y un solo tiempo, el de la parada del aviso.
      */
-    void emitRouteUpdate(String jobId, String lineId, JSONArray stops) {
+    void emitRouteUpdate(String jobId, String lineId, boolean first, int offset, String stopId, String status,
+                         JSONArray rows) {
         JSObject payload = new JSObject();
         payload.put("jobId", jobId);
         payload.put("lineId", lineId);
-        payload.put("stops", stops);
+        payload.put("first", first);
+        payload.put("offset", offset);
+        payload.put("stopId", stopId);
+        payload.put("status", status);
+        payload.put("rows", rows);
         payload.put("at", System.currentTimeMillis());
         notifyListeners("routeUpdate", payload);
+    }
+
+    /**
+     * Fin del barrido: donde esta el autobus. Es la MISMA respuesta con la que
+     * el servicio escribe la notificacion, para que la pestaña diga lo mismo.
+     *
+     * @param offset paradas antes de la del aviso (0 la suya); null si no hay.
+     */
+    void emitRouteDone(String jobId, String lineId, String kind, Integer offset) {
+        JSObject placement = new JSObject();
+        placement.put("kind", kind);
+        placement.put("offset", offset == null ? JSONObject.NULL : offset);
+        JSObject payload = new JSObject();
+        payload.put("jobId", jobId);
+        payload.put("lineId", lineId);
+        payload.put("done", true);
+        payload.put("placement", placement);
+        payload.put("at", System.currentTimeMillis());
+        notifyListeners("routeUpdate", payload);
+    }
+
+    static String statusLabel(int status) {
+        return statusName(status);
     }
 
     /**
@@ -486,6 +517,24 @@ public class BusTrackingPlugin extends Plugin {
             joined.append(stopId);
         }
 
+        return joined.toString();
+    }
+
+    /**
+     * Nombres de las paradas del recorrido, en el mismo orden que sus ids. Un
+     * nombre si puede llevar comas: se separan con otro caracter de control.
+     */
+    private static String joinNames(JSONArray names) {
+        if (names == null) {
+            return "";
+        }
+        StringBuilder joined = new StringBuilder();
+        for (int index = 0; index < names.length(); index += 1) {
+            if (index > 0) {
+                joined.append(BusTrackingService.NAME_SEPARATOR);
+            }
+            joined.append(clean(names.optString(index, "")).replace(BusTrackingService.NAME_SEPARATOR, " "));
+        }
         return joined.toString();
     }
 

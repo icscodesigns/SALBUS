@@ -44,6 +44,8 @@ export interface PickerSpec {
   attrs?: string
   /** Título de la hoja; por defecto «Elige …» con la etiqueta. */
   title?: string
+  /** Enseña también en el campo cerrado la línea secundaria (`hint`) de la opción elegida. */
+  hintInValue?: boolean
 }
 
 /** Desplegable abierto, si hay alguno. */
@@ -163,7 +165,11 @@ export function renderPicker(spec: PickerSpec): string {
   `
 
   const valueHtml = selected
-    ? `${selected.chip ? lineChip(selected.chip.lineId, selected.chip.color, 'sm') : ''}<span class="picker-value-text">${esc(selected.label)}</span>`
+    ? `${selected.chip ? lineChip(selected.chip.lineId, selected.chip.color, 'sm') : ''}<span class="picker-value-text">${esc(selected.label)}</span>${
+      spec.hintInValue && selected.hint
+        ? `<span class="picker-value-hint" data-key="hint-${esc(selected.hint)}">${esc(selected.hint)}</span>`
+        : ''
+    }`
     : `<span class="picker-value-text is-placeholder">${esc(spec.placeholder)}</span>`
 
   const field = variant === 'a'

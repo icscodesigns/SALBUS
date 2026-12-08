@@ -11,6 +11,21 @@
     />
     <meta name="theme-color" content="#0d47c8" />
     <title>SALBUS</title>
+    <script>
+      // La pantalla de carga empieza a animarse cuando la WebView ya pinta
+      // fotogramas (dos requestAnimationFrame seguidos), no al leer el HTML: en
+      // un arranque en frio Android tarda en dar los primeros fotogramas y la
+      // animacion corria sin verse y saltaba. Si no llegan, a los 1,5 s igual.
+      (function () {
+        var go = function () {
+          if (window.__splashGo) return
+          window.__splashGo = performance.now()
+          document.documentElement.classList.add('splash-go')
+        }
+        requestAnimationFrame(function () { requestAnimationFrame(go) })
+        setTimeout(go, 1500)
+      })()
+    </script>
   </head>
   <body>
     <!--

@@ -118,6 +118,9 @@ public class BusTrackingService extends Service {
      */
     public static final String FIELD_SEPARATOR = "\u001F";
 
+    /** Separa los nombres de las paradas del recorrido dentro de su campo. */
+    public static final String NAME_SEPARATOR = "\u001E";
+
     private static final String CHANNEL_ID = "salbus-seguimiento";
 
     /**
@@ -186,21 +189,28 @@ public class BusTrackingService extends Service {
     /**
      * Paradas anteriores que se miran para localizar el autobus.
      *
-     * Son las OCHO anteriores a la del aviso, la misma ventana que dibuja la
-     * pestana Seguir. Coincide con ROUTE_WINDOW_STOPS de src/services/bus-position.ts.
+     * Son las SEIS anteriores a la del aviso, las que dibuja la pestana Seguir
+     * (TRACKING_STOPS_BEFORE en src/services/tracking-sweep.ts), mas la
+     * siguiente a la del aviso, que se consulta primero.
      *
-     * Que sean ocho no significa ocho peticiones: la busqueda va de la parada
-     * del aviso hacia atras y se PARA en la primera que tenga el autobus
-     * encima, que es lo unico que hace falta saber para decir "a N paradas".
-     * Cuando esta cerca —justo cuando el dato sirve para algo— se encuentra a
-     * la primera o a la segunda. El tope de ocho solo dice hasta donde se puede
-     * llegar buscando cuando viene de lejos; antes eran seis y por eso el aviso
-     * se quedaba sin saber por donde venia justo en esos casos.
+     * Que sean seis no significa seis peticiones: el barrido va de la parada
+     * del aviso hacia atras y para al detectar al autobus y una parada mas.
+     * Si las seis lo esperan todavia, viene de mas alla y no se sigue buscando.
      */
-    private static final int ROUTE_WINDOW_STOPS = 8;
+    private static final int ROUTE_WINDOW_STOPS = 6;
 
-    /** Por encima de estos minutos no se busca: el autobus puede ni haber salido. */
-    private static final int ROUTE_SCAN_MAX_MINUTES = 20;
+    /** Pausa entre dos consultas del barrido (SWEEP_GAP_MS en tracking-sweep.ts). */
+    private static final long SWEEP_GAP_MS = 1_000L;
+
+    /** Margen en minutos al reconocer el autobus por tiempos (TIME_MATCH_TOLERANCE). */
+    private static final int TIME_MATCH_TOLERANCE = 1;
+
+    /**
+     * Metros por detras de una parada a partir de los cuales el autobus ya la
+     * ha pasado (PASSED_METERS en tracking-sweep.ts): la fuente lo sigue
+     * listando un rato con la distancia en negativo.
+     */
+    private static final int PASSED_METERS = 30;
 
     /**
      * Cada cuanto se vuelve a buscar por donde viene.
@@ -387,6 +397,19 @@ public class BusTrackingService extends Service {
         long stopsAwayAt = 0L;
         /** Ultima busqueda, se salde con hallazgo o no. */
         long routeSweptAt = 0L;
+        /** Parada siguiente a la del aviso, y su nombre; vacia si es la ultima. */
+        String nextStop = "";
+        String nextStopName = "";
+        /** Nombres de las paradas de {@link #route}, en el mismo orden. */
+        String[] routeNames = new String[0];
+        /**
+         * Resultado del ultimo barrido: "at" (llegando a la parada placeOffset),
+         * "between" (entre la parada placeOffset, ya pasada, y la siguiente),
+         * "beyond" (mas alla de las miradas) o "unknown".
+         */
+        String placeKind = "unknown";
+        int placeOffset = -1;
+        long placedAt = 0L;
         /** Ultima vez que llegaron datos validos de la fuente (0 si aun no). */
         long dataAt = 0L;
 
@@ -403,15 +426,38 @@ public class BusTrackingService extends Service {
             return stopsAway >= 0 && now - stopsAwayAt <= ROUTE_FIX_MAX_AGE_MS;
         }
 
-        /** "en tu parada" / "a 1 parada" / "a 4 paradas", o vacio si no consta. */
+        /** Nombre de la parada a {@code offset} paradas antes de la del aviso. */
+        String nameAt(int offset) {
+            if (offset <= 0) {
+                return stopName;
+            }
+            String name = offset - 1 < routeNames.length ? routeNames[offset - 1] : "";
+            if (name.isEmpty() && offset - 1 < route.length) {
+                return "la parada " + route[offset - 1];
+            }
+            return name;
+        }
+
+        /**
+         * Por donde viene, con el ultimo barrido: el mismo texto que
+         * describePlacement en tracking-sweep.ts. Vacio si no consta o es viejo.
+         */
         String whereText(long now) {
-            if (!hasFreshFix(now)) {
+            if (now - placedAt > ROUTE_FIX_MAX_AGE_MS) {
                 return "";
             }
-            if (stopsAway == 0) {
-                return "en tu parada";
+            if ("beyond".equals(placeKind)) {
+                return route.length < ROUTE_WINDOW_STOPS
+                    ? "sin salir de cabecera"
+                    : "más allá de " + ROUTE_WINDOW_STOPS + " paradas";
             }
-            return stopsAway == 1 ? "a 1 parada" : "a " + stopsAway + " paradas";
+            if ("at".equals(placeKind)) {
+                return placeOffset <= 0 ? "en tu parada" : "llegando a " + nameAt(placeOffset);
+            }
+            if ("between".equals(placeKind) && placeOffset > 0) {
+                return "entre " + nameAt(placeOffset) + " y " + nameAt(placeOffset - 1);
+            }
+            return "";
         }
     }
 
@@ -545,13 +591,18 @@ public class BusTrackingService extends Service {
         private boolean fetched = false;
 
         ArrivalsClient.Result get(String stopId) {
+            return get(stopId, JOB_SPACING_MS);
+        }
+
+        /** Con otra pausa: el barrido de un aviso va a una consulta por segundo. */
+        ArrivalsClient.Result get(String stopId, long gapMs) {
             ArrivalsClient.Result cached = byStop.get(stopId);
             if (cached != null) {
                 return cached;
             }
 
             if (fetched) {
-                sleep(JOB_SPACING_MS);
+                sleep(gapMs);
             }
             fetched = true;
 
@@ -869,6 +920,9 @@ public class BusTrackingService extends Service {
                 job.stopsAway = previous.stopsAway;
                 job.stopsAwayAt = previous.stopsAwayAt;
                 job.routeSweptAt = previous.routeSweptAt;
+                job.placeKind = previous.placeKind;
+                job.placeOffset = previous.placeOffset;
+                job.placedAt = previous.placedAt;
             } else {
                 // Se acota al ultimo autobus pendiente: crear el aviso significa
                 // que aun queda alguno por ver, y con la cuenta ya completa nunca
@@ -892,7 +946,7 @@ public class BusTrackingService extends Service {
      */
     @Nullable
     private static Job parseJob(String raw) {
-        String[] parts = raw.split(Pattern.quote(FIELD_SEPARATOR), 9);
+        String[] parts = raw.split(Pattern.quote(FIELD_SEPARATOR), 12);
         if (parts.length < 5) {
             return null;
         }
@@ -901,6 +955,11 @@ public class BusTrackingService extends Service {
         job.route = parseRoute(parts, 6);
         job.directionKey = parts.length > 7 ? parts[7] : "";
         job.skip = Math.min(MAX_SKIP, Math.max(0, parseInt(parts, 8)));
+        job.nextStop = parts.length > 9 ? parts[9].trim() : "";
+        job.nextStopName = parts.length > 10 ? parts[10] : "";
+        job.routeNames = parts.length > 11 && !parts[11].isEmpty()
+            ? parts[11].split(Pattern.quote(NAME_SEPARATOR), -1)
+            : new String[0];
         return job;
     }
 
@@ -913,7 +972,8 @@ public class BusTrackingService extends Service {
     private static String encodeFresh(Job job) {
         return String.join(FIELD_SEPARATOR,
             job.id, job.stopId, job.stopName, job.lineId, job.destination, "0",
-            String.join(",", job.route), job.directionKey, "0");
+            String.join(",", job.route), job.directionKey, "0",
+            job.nextStop, job.nextStopName, String.join(NAME_SEPARATOR, job.routeNames));
     }
 
     /**
@@ -934,6 +994,8 @@ public class BusTrackingService extends Service {
         job.stopsAway = -1;
         job.stopsAwayAt = 0L;
         job.routeSweptAt = 0L;
+        job.placeKind = "unknown";
+        job.placedAt = 0L;
 
         // Se consulta ya para que la notificacion diga enseguida el nuevo tiempo.
         if (running && worker != null) {
@@ -1266,7 +1328,23 @@ public class BusTrackingService extends Service {
      * @return true si el aviso ha completado su objetivo y ya no esta en la lista.
      */
     private boolean pollJob(Job job, int slot, Cycle cycle) {
-        ArrivalsClient.Result result = cycle.get(job.stopId);
+        // Barrido parada a parada: con la pestaña Seguir delante en cada ciclo, y
+        // sin ella cada ROUTE_SWEEP_MS (basta para el texto de la notificacion).
+        // Empieza por la parada SIGUIENTE a la del aviso y sigue por la del aviso.
+        long now = System.currentTimeMillis();
+        boolean sweepDue = (job.route.length > 0 || !job.nextStop.isEmpty())
+            && (routeWatch || now - job.routeSweptAt >= ROUTE_SWEEP_MS);
+        ArrivalsClient.Result after = null;
+        if (sweepDue && !job.nextStop.isEmpty()) {
+            after = cycle.get(job.nextStop);
+            if (after.status == ArrivalsClient.STATUS_THROTTLED) {
+                // La fuente pide aflojar: se corta el barrido entero.
+                sweepDue = false;
+                backoffMs = Math.min(BACKOFF_MAX_MS, backoffMs * 2);
+            }
+        }
+
+        ArrivalsClient.Result result = cycle.get(job.stopId, SWEEP_GAP_MS);
         job.throttled = result.status == ArrivalsClient.STATUS_THROTTLED;
 
         if (job.throttled) {
@@ -1323,13 +1401,10 @@ public class BusTrackingService extends Service {
                 vibrateShort();
             }
 
-            // Por donde viene, con la misma deteccion que "ver por donde viene".
-            // Solo con el primero: el barrido encuentra el autobus mas adelantado,
-            // y con el segundo diria donde esta el que se deja pasar.
-            if (job.skip > 0) {
-                job.stopsAway = -1;
-            } else {
-                sweepRoute(job, minutes, cycle);
+            // Por donde viene: el barrido sigue al autobus que se sigue (el
+            // primero o, tras "Saltar", el que toque) por su numero de vehiculo.
+            if (sweepDue) {
+                sweepRoute(job, result, after, cycle);
             }
 
             String where = job.whereText(System.currentTimeMillis());
@@ -1370,6 +1445,10 @@ public class BusTrackingService extends Service {
                 return registerBusPassed(job, slot);
             }
 
+            if (sweepDue) {
+                // Sin autobus que seguir: la pestaña tiene que dejar de situarlo.
+                sweepRoute(job, result, after, cycle);
+            }
             update(job, slot, title(job), body(job, "Sin paso previsto"));
             notifyUi(job, result.status, -1, false);
             return false;
@@ -1382,165 +1461,202 @@ public class BusTrackingService extends Service {
     }
 
     /**
-     * Busca en que parada anterior esta el autobus.
+     * Barrido parada a parada: donde esta el autobus, SOLO con datos de la fuente.
      *
-     * La fuente oficial NUNCA dice donde esta un autobus: por cada parada solo
-     * publica "linea N, M minutos". Lo unico que delata una presencia es que ese
-     * contador caiga a cero o uno. Asi que se mira eso mismo en las paradas
-     * anteriores del recorrido, que llegan ordenadas de la mas cercana a la mas
-     * lejana, y se para en LA PRIMERA que lo cumpla: siendo la mas cercana de
-     * las que lo tienen, es la mas avanzada, y un autobus solo avanza.
+     * Es la misma regla que src/services/tracking-sweep.ts (locateBus), portada
+     * a Java para que la notificacion y la pestaña Seguir digan lo mismo:
      *
-     * Ese orden no es cosmetico, es lo que hace la busqueda barata. Cuando el
-     * autobus esta cerca —justo cuando el dato sirve para algo— se encuentra a
-     * la primera o a la segunda consulta. Y no se mira mas atras de donde puede
-     * estar segun lo que falta: con cinco minutos por delante no tiene sentido
-     * consultar la parada de hace diez.
+     *  - Ya se han consultado la parada SIGUIENTE a la del aviso y la del aviso
+     *    (en ese orden, al principio de pollJob). De la del aviso sale el
+     *    autobus seguido: el primero (o el que toque tras "Saltar").
+     *  - Se va hacia atras, una parada por segundo. Mientras una parada lo
+     *    espera todavia, el autobus no ha pasado por ella. Se le reconoce por su
+     *    numero de vehiculo y, si la fuente no lo da, por los tiempos (en la
+     *    parada de atras llega antes o en el mismo minuto).
+     *  - La primera parada que ya no lo espera es la que acaba de dejar atras:
+     *    el autobus esta llegando a la de delante (si la fuente lo da por
+     *    llegando) o entre las dos. Esa parada de mas es la "una mas" que
+     *    confirma la deteccion; ahi se para.
+     *  - Con tope en las seis anteriores: si todas lo esperan, viene de mas
+     *    alla. Un 429 corta el barrido entero.
+     *
+     * Cada parada consultada se manda a la web en cuanto se sabe (emitRouteUpdate)
+     * y al final la colocacion (emitRouteDone).
      */
-    private void sweepRoute(Job job, int minutes, Cycle cycle) {
+    private void sweepRoute(Job job, ArrivalsClient.Result target, @Nullable ArrivalsClient.Result after,
+                            Cycle cycle) {
         long now = System.currentTimeMillis();
-
-        if (job.route.length == 0) {
-            return;
-        }
-
-        // Lejos no se busca: "a trece paradas" no cambia lo que nadie va a
-        // hacer, y costaria el maximo de peticiones cuando menos falta hace.
-        if (minutes < 0 || minutes > ROUTE_SCAN_MAX_MINUTES) {
-            job.stopsAway = -1;
-            return;
-        }
-
-        if (now - job.routeSweptAt < ROUTE_SWEEP_MS) {
-            return;
-        }
-
         job.routeSweptAt = now;
 
-        // Se recorre la ventana ENTERA hacia atras. No se recorta por los
-        // minutos que faltan: ese calculo daba por sentado un ritmo fijo entre
-        // paradas, y en cuanto el autobus acumulaba retraso o trafico la
-        // busqueda se paraba antes de llegar a el, con lo que el aviso se
-        // quedaba sin decir por donde venia justo cuando mas se preguntaba.
-        //
-        // Lo que sigue acotando el COSTE es la salida anticipada: en cuanto se
-        // cierra el tramo de paradas seguidas con el autobus encima, las de mas
-        // atras ya no cambian la respuesta. Salvo con la pantalla "Seguir"
-        // delante, que dibuja las ocho y por tanto las necesita todas.
         boolean watching = routeWatch;
-        int depth = job.route.length;
-        int found = -1;
-        // Tramo de paradas SEGUIDAS con el autobus "llegando". Con paradas
-        // cercanas el mismo autobus sale en dos o tres a la vez, y se situa en
-        // la mas lejana de ellas: la busqueda no se cierra al encontrarlo, sino
-        // en la primera parada de mas atras que ya no lo tiene encima.
-        boolean runOpen = false;
-
-        // Con la pantalla "Seguir" delante, el barrido se cuenta MIENTRAS ocurre.
-        //
-        // Antes solo se mandaba el resultado, y solo al terminar: dieciseis
-        // segundos en los que el recorrido dibujado no se movia ni decia por
-        // que. La web no podia pintar "esperando turno" ni "consultando" porque
-        // el unico que sabia por que parada iba la busqueda era este servicio, y
-        // se lo callaba hasta el final. Ahora se anuncia la cola entera al
-        // empezar y cada parada al entrar en turno, que es lo que hace que el
-        // punto de estado diga la verdad.
         if (watching) {
             emitRouteProgress(job, queuedFrom(job, 0), null);
         }
 
-        for (int index = 0; index < depth; index += 1) {
-            if (!running) {
-                // Se sale por el final para vaciar la cola en pantalla; volver
-                // aqui mismo dejaria el punto azul encendido en la ultima parada
-                // consultada hasta el siguiente barrido.
-                break;
-            }
+        if (after != null) {
+            emitSweepStop(job, true, -1, job.nextStop, after);
+        }
+        emitSweepStop(job, after == null, 0, job.stopId, target);
 
-            if (watching) {
-                emitRouteProgress(job, queuedFrom(job, index + 1), job.route[index]);
-            }
+        String kind;
+        int offset = -1;
 
-            ArrivalsClient.Result result = cycle.get(job.route[index]);
+        // El seguido es el primero (o el que toque tras "Saltar") de los que AUN
+        // no han pasado por tu parada.
+        List<ArrivalsClient.Arrival> rows = target.status == ArrivalsClient.STATUS_OK
+            ? comingRows(target.lineArrivals(job.lineId))
+            : new ArrayList<ArrivalsClient.Arrival>();
+        ArrivalsClient.Arrival head = job.skip < rows.size() ? rows.get(job.skip) : null;
 
-            // Un 429 o un error de red no dicen nada de esa parada: seguir
-            // buscando hacia atras daria por descartada una parada que no se ha
-            // llegado a mirar, y el autobus acabaria "mas lejos" de lo que esta.
-            if (result.status == ArrivalsClient.STATUS_THROTTLED) {
-                backoffMs = Math.min(BACKOFF_MAX_MS, backoffMs * 2);
-                break;
-            }
+        if (target.status == ArrivalsClient.STATUS_THROTTLED || target.status == ArrivalsClient.STATUS_ERROR
+            || head == null) {
+            kind = "unknown";
+        } else {
+            boolean byVehicle = !head.vehicleId.isEmpty();
+            ArrivalsClient.Arrival previous = head;
+            int lastSeen = 0;
+            kind = null;
 
-            if (result.status != ArrivalsClient.STATUS_OK) {
-                // Una parada sin respuesta corta el tramo: no se puede afirmar
-                // que el autobus siga "llegando" en ella.
-                runOpen = false;
-                if (found > 0 && !watching) {
+            for (int index = 0; index < job.route.length; index += 1) {
+                if (!running) {
+                    kind = "unknown";
                     break;
                 }
-                continue;
-            }
 
-            ArrivalsClient.Arrival arrival = result.findLine(job.lineId);
-
-            // Lo consultado se comparte con la web, tenga o no autobus encima:
-            // "por aqui no viene" es tan dibujable como "aqui esta".
-            //
-            // Se manda parada A PARADA, en cuanto se sabe, y no en un lote al
-            // acabar: el barrido dura mas de quince segundos y agrupar el
-            // resultado dejaba el recorrido dibujado congelado todo ese rato
-            // para luego rellenarse de golpe.
-            try {
-                JSONObject entry = new JSONObject();
-                entry.put("stopId", job.route[index]);
-                entry.put("minutes", arrival == null ? -1 : arrival.minutes);
-                entry.put("arriving", arrival != null && arrival.arriving);
-
-                JSONArray one = new JSONArray();
-                one.put(entry);
-
-                BusTrackingPlugin plugin = listener;
-                if (plugin != null) {
-                    plugin.emitRouteUpdate(job.id, job.lineId, one);
+                if (watching) {
+                    emitRouteProgress(job, queuedFrom(job, index + 1), job.route[index]);
                 }
-            } catch (Exception ignored) {
-                /* una parada sin serializar no invalida el resto del barrido */
+
+                ArrivalsClient.Result result = cycle.get(job.route[index], SWEEP_GAP_MS);
+                emitSweepStop(job, false, index + 1, job.route[index], result);
+
+                if (result.status == ArrivalsClient.STATUS_THROTTLED || result.status == ArrivalsClient.STATUS_ERROR) {
+                    if (result.status == ArrivalsClient.STATUS_THROTTLED) {
+                        backoffMs = Math.min(BACKOFF_MAX_MS, backoffMs * 2);
+                    }
+                    // Sin respuesta no se puede afirmar que la haya pasado; si
+                    // llegaba a la de delante, eso si consta.
+                    if (previous.arriving) {
+                        kind = "at";
+                        offset = lastSeen;
+                    } else {
+                        kind = "unknown";
+                    }
+                    break;
+                }
+
+                ArrivalsClient.Arrival row = matchBus(
+                    result.status == ArrivalsClient.STATUS_OK
+                        ? result.lineArrivals(job.lineId)
+                        : new ArrayList<ArrivalsClient.Arrival>(),
+                    previous, byVehicle, head.vehicleId);
+
+                if (row == null) {
+                    // Esta parada ya no lo espera: la ha dejado atras.
+                    if (previous.arriving) {
+                        kind = "at";
+                        offset = lastSeen;
+                    } else {
+                        kind = "between";
+                        offset = index + 1;
+                    }
+                    break;
+                }
+
+                previous = row;
+                lastSeen = index + 1;
             }
 
-            boolean atStop = arrival != null && (arrival.arriving || arrival.minutes <= 1);
-
-            if (atStop && (found < 0 || runOpen)) {
-                // La primera que lo tiene encima abre el tramo mas avanzado; las
-                // que siguen hacia atras, seguidas, lo llevan a la mas lejana.
-                // +1 porque route[0] es la parada ANTERIOR a la del aviso.
-                found = index + 1;
-                runOpen = true;
-            } else if (!atStop && found > 0) {
-                runOpen = false;
-
-                if (!watching) {
-                    break;
+            if (kind == null) {
+                // Todas las miradas lo esperan: llega a la mas lejana o viene de
+                // mas alla.
+                if (previous.arriving) {
+                    kind = "at";
+                    offset = lastSeen;
+                } else {
+                    kind = "beyond";
                 }
             }
         }
 
-        // La cola se vacia SIEMPRE al terminar, tambien si el barrido se corto
-        // por un 429 o porque el servicio se esta parando: una parada que se
-        // quedara marcada "consultando" para siempre miente igual que no
-        // marcarla.
+        // La cola se vacia SIEMPRE al terminar, tambien si el barrido se corto.
         if (watching) {
             emitRouteProgress(job, new JSONArray(), null);
         }
 
-        if (found > 0) {
-            job.stopsAway = found;
+        job.placeKind = kind;
+        job.placeOffset = offset;
+        job.placedAt = now;
+        if ("at".equals(kind) || "between".equals(kind)) {
+            job.stopsAway = Math.max(0, offset);
             job.stopsAwayAt = now;
         } else {
-            // No consta en ninguna de las miradas. Puede estar mas atras del
-            // tope, entre dos paradas sin llegar a "llegando", o la fuente puede
-            // no estar publicando esa linea ahora. Se calla en vez de repetir lo
-            // anterior.
             job.stopsAway = -1;
+        }
+
+        BusTrackingPlugin plugin = listener;
+        if (plugin != null) {
+            plugin.emitRouteDone(job.id, job.lineId, kind,
+                "at".equals(kind) || "between".equals(kind) ? Integer.valueOf(offset) : null);
+        }
+    }
+
+    /**
+     * El mismo autobus en la parada de atras: por su vehiculo o, sin el, la
+     * llegada mas tardia que no pase de los minutos de la parada de delante
+     * (mas un minuto de redondeo). Copia de `match` en tracking-sweep.ts.
+     */
+    @Nullable
+    static ArrivalsClient.Arrival matchBus(List<ArrivalsClient.Arrival> rows, ArrivalsClient.Arrival downstream,
+                                           boolean byVehicle, String vehicleId) {
+        ArrivalsClient.Arrival best = null;
+        for (ArrivalsClient.Arrival row : comingRows(rows)) {
+            if (byVehicle) {
+                if (row.vehicleId.equals(vehicleId)) {
+                    return row;
+                }
+                continue;
+            }
+            if (row.minutes <= downstream.minutes + TIME_MATCH_TOLERANCE && (best == null || row.minutes > best.minutes)) {
+                best = row;
+            }
+        }
+        return best;
+    }
+
+    /** Los que todavia tienen que llegar a la parada (comingRows en tracking-sweep.ts). */
+    static List<ArrivalsClient.Arrival> comingRows(List<ArrivalsClient.Arrival> rows) {
+        List<ArrivalsClient.Arrival> coming = new ArrayList<>();
+        for (ArrivalsClient.Arrival row : rows) {
+            if (row.distanceMeters >= -PASSED_METERS || row.distanceMeters == -1) {
+                coming.add(row);
+            }
+        }
+        return coming;
+    }
+
+    /** Lo que vio el barrido en una parada, para la pestaña Seguir. */
+    private void emitSweepStop(Job job, boolean first, int offset, String stopId, ArrivalsClient.Result result) {
+        BusTrackingPlugin plugin = listener;
+        if (plugin == null) {
+            return;
+        }
+        try {
+            JSONArray rows = new JSONArray();
+            if (result.status == ArrivalsClient.STATUS_OK) {
+                for (ArrivalsClient.Arrival arrival : result.lineArrivals(job.lineId)) {
+                    JSONObject entry = new JSONObject();
+                    entry.put("vehicleId", arrival.vehicleId);
+                    entry.put("minutes", arrival.minutes);
+                    entry.put("arriving", arrival.arriving);
+                    entry.put("distance", arrival.distanceMeters);
+                    rows.put(entry);
+                }
+            }
+            plugin.emitRouteUpdate(job.id, job.lineId, first, offset, stopId,
+                BusTrackingPlugin.statusLabel(result.status), rows);
+        } catch (Exception ignored) {
+            /* una parada sin serializar no invalida el resto del barrido */
         }
     }
 
@@ -1582,6 +1698,8 @@ public class BusTrackingService extends Service {
             job.stopsAway = -1;
             job.stopsAwayAt = 0L;
             job.routeSweptAt = 0L;
+            job.placeKind = "unknown";
+            job.placedAt = 0L;
             notifyPassed(job);
             return false;
         }
@@ -1596,6 +1714,8 @@ public class BusTrackingService extends Service {
         job.stopsAway = -1;
         job.stopsAwayAt = 0L;
         job.routeSweptAt = 0L;
+        job.placeKind = "unknown";
+        job.placedAt = 0L;
 
         if (job.busesSeen >= targetBuses) {
             finish(job, slot);

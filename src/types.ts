@@ -75,6 +75,11 @@ export interface Arrival {
    */
   /** Distancia del autobus a la parada, en metros. */
   distanceMeters?: number
+  /**
+   * Metros que el autobús lleva YA PASADA la parada (la fuente lo da como
+   * distancia negativa mientras lo sigue listando). Solo para el seguimiento.
+   */
+  pastStopMeters?: number
   /** Retraso sobre el horario en minutos; negativo = adelantado. */
   delayMinutes?: number
   /** Hora de paso programada (HH:MM, hora de Salamanca). */
