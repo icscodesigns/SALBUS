@@ -18,6 +18,15 @@
  * fiestas locales solo llegan con una versión nueva de la app.
  */
 
+/**
+ * Lo que dice la casilla «Horario» de Inicio: «Normal» de lunes a sábado y
+ * «Especial» en domingo o festivo. Es solo el rótulo: el horario GTFS de los
+ * sábados sigue siendo el suyo (`currentDayType`).
+ */
+export function scheduleStateLabel(date: Date, isHoliday: boolean): 'Normal' | 'Especial' {
+  return isHoliday || date.getDay() === 0 ? 'Especial' : 'Normal'
+}
+
 export interface Holiday {
   /** `YYYY-MM-DD` */
   date: string

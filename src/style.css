@@ -178,10 +178,36 @@ p {
      desvanecido es de opacidad (lo ejecuta el compositor aunque el hilo
      principal este ocupado procesando datos) y `splash-release` le quita los
      toques en cuanto empieza, para que nunca tape la app aunque la pagina vaya
-     lenta. `will-change` la mantiene en su propia capa para que el fundido no
-     obligue a repintar nada. */
-  will-change: opacity;
+     lenta. Sin `will-change`: era una capa a pantalla completa que la GPU
+     componía en cada fotograma de la animación; el fundido la crea solo
+     mientras dura. */
   animation: splash-out 0.32s ease 1.45s forwards, splash-release 0.01s step-start 1.45s forwards;
+}
+
+/* Las animaciones de la pantalla de carga esperan a que la WebView pinte
+   fotogramas (clase `splash-go`, ver index.html): así se ven enteras. */
+html:not(.splash-go) .splash:not(.is-done),
+html:not(.splash-go) .splash:not(.is-done) *,
+html:not(.splash-go) #app {
+  animation-play-state: paused;
+}
+
+/* Mientras la pantalla de carga tapa la app, la app no se pinta: medido en el
+   emulador, pintar y rasterizar la app detrás dejaba el splash a ~11 fps; sin
+   ella, ~30 fps (el techo de su GPU). Se hace visible justo cuando el splash
+   empieza a desvanecerse, o al retirarlo antes desde main.ts. */
+#app {
+  animation: app-reveal 0.01s step-end 1.45s both;
+}
+
+body:has(> .splash.is-done) #app,
+body:not(:has(> .splash)) #app {
+  animation: none;
+}
+
+@keyframes app-reveal {
+  from { visibility: hidden; }
+  to { visibility: visible; }
 }
 
 .splash.is-done {
@@ -648,6 +674,18 @@ p {
   cursor: pointer;
   transition: color 0.3s ease;
   z-index: 1;
+  /* Sin el destello rectangular que el WebView pinta al tocar: solo se ve
+     la pastilla azul deslizándose. */
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  user-select: none;
+  outline: none;
+}
+
+.tabbar-item:focus-visible {
+  outline: 2px solid var(--brand-600);
+  outline-offset: -2px;
+  border-radius: 18px;
 }
 
 .tabbar-item > span {
@@ -4833,41 +4871,6 @@ button.tour-backdrop {
    se recortara con puntos suspensivos, faltar y estar cortado se
    verían igual. */
 
-/*
- * "Por donde viene", en su propia linea bajo el sentido.
- *
- * Iba pegado al final del sentido, como cola del mismo parrafo. Con un sentido
- * de dos lineas —lo normal: "Hacia Vistahermosa (278)" ya las ocupa— el
- * distintivo acababa colgando solo en una tercera, a media altura y sin nada al
- * lado: se leia como un cartel puesto en medio de la tarjeta, no como el dato
- * de esa parada.
- *
- * `align-self: start` es lo que hace que se cina a su texto en vez de estirarse
- * a lo ancho de la tarjeta, y el margen de arriba lo separa del sentido lo mismo
- * que el sentido esta separado del titulo, en la misma columna que los dos.
- */
-.stops-away {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  gap: 5px;
-  margin-top: 5px;
-  padding: 3px 10px 3px 8px;
-  border-radius: var(--r-full);
-  background: var(--info-soft);
-  color: var(--link);
-  font-size: 12.5px;
-  font-weight: 700;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.stops-away svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-
 /* ==================================================================
    Parada más cercana
    ------------------------------------------------------------------
@@ -6162,6 +6165,31 @@ body.is-reordering .stop-col-num.is-grip {
   overflow-wrap: break-word;
 }
 
+/* Dato vivo junto al valor elegido (p. ej. «4 min» del autobús): no se corta
+   y, si no cabe, baja de renglón. */
+.picker-value:has(.picker-value-hint) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.picker-value-hint {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  background: var(--info-soft);
+  color: var(--link);
+  font-size: 12.5px;
+  font-weight: 800;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  animation: trk-val-in 360ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .picker-value-hint { animation: none; }
+}
+
 .picker-value-text.is-placeholder {
   font-weight: 600;
   color: var(--text-3);
@@ -6980,25 +7008,127 @@ body.is-reordering .stop-col-num.is-grip {
  * v8 · Seguir: panel por posición del autobús                          *
  * ================================================================== */
 
+/* Pie del panel: pastillas breves (estado, antigüedad, autobús) y una línea
+   discreta con el origen de los datos. Se reparten en varias filas si no
+   caben, sin cortar texto. */
 .trk-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  margin: 0;
-  padding: 4px 14px 10px;
-  font-size: 12px;
-  color: var(--text-3);
-  text-align: center;
+  margin: 2px 0 0;
+  padding: 6px 14px 2px;
 }
 
+.trk-foot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.trk-foot-pill svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-3);
+}
+
+.trk-foot-pill.is-live {
+  border-color: transparent;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.trk-foot-pill.is-live.is-sweeping {
+  background: var(--info-soft);
+  color: var(--link);
+}
+
+.trk-foot-pill.is-sweeping .trk-live-dot {
+  background: var(--link);
+}
+
+.trk-foot-src {
+  margin: 0;
+  padding: 4px 14px 10px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.trk-foot-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.trk-foot-note svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 1px;
+  color: var(--text-3);
+}
+
+.trk-foot-note.is-searching svg {
+  color: var(--link);
+  animation: trk-spin 1.1s linear infinite;
+}
+
+@keyframes trk-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Punto «en directo»: un aro que se expande (transform + opacity). */
 .trk-live-dot {
-  width: 8px;
-  height: 8px;
+  position: relative;
+  width: 7px;
+  height: 7px;
   flex: 0 0 auto;
   border-radius: var(--r-full);
   background: var(--ok);
-  animation: trk-pulse 1.6s ease-in-out infinite;
+}
+
+.trk-live-dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  animation: trk-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes trk-ping {
+  from { opacity: 0.7; transform: scale(1); }
+  75%, to { opacity: 0; transform: scale(2.6); }
+}
+
+@keyframes trk-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @keyframes trk-pulse {
@@ -7085,9 +7215,38 @@ body.is-reordering .stop-col-num.is-grip {
 }
 
 .trk-tl {
+  position: relative;
   list-style: none;
   margin: 0;
   padding: 8px 14px 6px;
+}
+
+/* El autobús del carril: UN elemento que no se repinta y que main.ts coloca con
+   transform en la parada a la que llega o entre dos paradas. La transición hace
+   el desplazamiento suave de un barrido al siguiente. */
+.trk-bus-lane {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.trk-bus-float {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  transform: translate(-100px, 0);
+  transition: transform 900ms cubic-bezier(0.22, 0.8, 0.24, 1), opacity 220ms ease-out;
+  will-change: transform;
+}
+
+.trk-bus-float.is-shown {
+  opacity: 1;
+}
+
+.trk-bus-float.is-instant {
+  transition: none;
 }
 
 .trk-row {
@@ -7171,11 +7330,99 @@ body.is-reordering .stop-col-num.is-grip {
 }
 
 .trk-dist {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   font-size: 13px;
   font-weight: 800;
+  line-height: 1.2;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* Minutos que da la fuente para esa parada, bajo la distancia. */
+.trk-eta {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-3);
+}
+
+/* Cada dato entra al llegar de la fuente (o al cambiar): solo opacidad y
+   transform, en el compositor. Un dato que no cambia conserva su nodo
+   (data-key = texto) y no se vuelve a animar. */
+.trk-val,
+.trk-eta {
+  display: block;
+  animation: trk-val-in 460ms cubic-bezier(0.22, 0.8, 0.24, 1) both;
+}
+
+.trk-eta {
+  animation-delay: 70ms;
+}
+
+@keyframes trk-val-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Primera vez: barras de carga del mismo alto que los dos renglones, para que
+   al llegar el dato la fila no cambie de altura. */
+.trk-dist.is-loading {
+  gap: 5px;
+  padding: 2px 0;
+}
+
+.trk-skel {
+  position: relative;
+  display: block;
+  width: 46px;
+  height: 11px;
+  border-radius: 6px;
+  background: var(--surface-3);
+  overflow: hidden;
+  animation: sk-breathe 1.4s ease-in-out infinite;
+}
+
+.trk-skel.is-short {
+  width: 32px;
+  height: 9px;
+  animation-delay: 0.15s;
+}
+
+.trk-skel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent, color-mix(in srgb, #fff 30%, transparent), transparent);
+  transform: translateX(-100%);
+  animation: sk-sweep 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+:root[data-theme='dark'] .trk-skel::after {
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.1), transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .trk-skel::after {
+    background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.1), transparent);
+  }
+}
+
+/* La parada que se está consultando ahora: un aro que se expande desde su
+   punto (transform + opacity). */
+.trk-row.is-fetching .trk-dot::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: var(--r-full);
+  border: 2px solid var(--link);
+  animation: trk-fetch 1.1s cubic-bezier(0.22, 0.8, 0.24, 1) infinite;
+}
+
+@keyframes trk-fetch {
+  from { opacity: 0.8; transform: scale(0.5); }
+  to { opacity: 0; transform: scale(1.25); }
 }
 
 .trk-row.is-passed .trk-name,
@@ -7459,31 +7706,161 @@ body.is-reordering .stop-col-num.is-grip {
 
 /* ---- Widget de Inicio ---- */
 
-.trk-banner-more {
+/* Tarjeta abreviada de un aviso en Inicio (diseño A, «filas ordenadas»):
+   cabecera con los minutos solos a la derecha, pastillas de paradas y
+   distancia, y una barra inferior con «Ver el recorrido» y las acciones. */
+.trk-banner-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px 10px;
+}
+
+.trk-banner-top .line-chip {
+  flex: none;
+}
+
+.trk-banner-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* El nombre de la parada en una línea; el sentido, entero aunque baje. */
+.trk-banner-copy .card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trk-banner-dir {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.trk-banner-eta {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+/* Los minutos son el dato principal del panel: grandes y de ancho fijo. */
+.trk-banner-eta .eta-value {
+  font-size: 42px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+}
+
+.trk-banner-eta .eta-unit {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.trk-banner-eta .eta-now {
+  font-size: 18px;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+}
+
+.trk-banner-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 16px 12px;
+}
+
+/* Cada pastilla en una línea; si no caben las dos, la segunda baja. */
+.trk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.trk-pill.is-count {
+  background: var(--info-soft);
+  border-color: transparent;
+  color: var(--link);
+  font-weight: 800;
+}
+
+.trk-pill svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.trk-banner-bar {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 40px;
-  border: 0;
+  gap: 8px;
+  padding: 6px 12px 6px 6px;
   border-top: 1px solid var(--border);
+}
+
+.trk-banner-more {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--link);
   font: inherit;
   font-size: 13px;
   font-weight: 800;
+  text-align: left;
   cursor: pointer;
 }
 
 .trk-banner-more svg {
   width: 16px;
   height: 16px;
+  flex: none;
+}
+
+/* Objetivos táctiles de 44 px en la barra. */
+.trk-banner-bar .mini-btn {
+  width: 44px;
+  height: 44px;
+}
+
+/* Cerrar borra el seguimiento: en rojo suave, para que no se confunda con
+   saltar. */
+.trk-banner-bar .mini-btn.is-danger {
+  border-color: transparent;
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .trk-live-dot { animation: none; }
+  .trk-live-dot, .trk-live-dot::after { animation: none; }
+  .trk-foot-note.is-searching svg { animation: none; }
+  .trk-val, .trk-eta { animation: trk-fade 160ms linear both; }
+  .trk-skel, .trk-skel::after { animation: none; }
+  .trk-row.is-fetching .trk-dot::after { animation: none; opacity: 0.6; }
   .trk-b-fill, .trk-b-bus { transition: none; }
+  .trk-bus-float { transition: opacity 120ms linear; }
 }
 
 /* ================================================================== *
@@ -7704,12 +8081,18 @@ body.is-reordering .stop-col-num.is-grip {
   white-space: nowrap;
 }
 
+/* «Normal» / «Especial»: si la casilla es muy estrecha, se parte en vez de
+   recortarse. */
 .hero-twin .hero-twin-day strong {
   font-size: 17px;
   line-height: 1.25;
+  max-width: 100%;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
-/* «Estado» encima del valor, pequeño: la casilla dice qué horario rige hoy. */
+/* «Horario» encima del valor, pequeño: la casilla dice qué horario rige hoy. */
 .hero-twin-day em {
   font-style: normal;
   font-size: 9.5px;
@@ -7719,8 +8102,7 @@ body.is-reordering .stop-col-num.is-grip {
   opacity: 0.7;
 }
 
-.hero-twin-day.is-festivo strong,
-.hero-twin-day.is-finde strong {
+.hero-twin-day.is-especial strong {
   color: #ffe08a;
 }
 
@@ -7831,21 +8213,6 @@ a.hero-c-item {
 
 .hero-c-item:active {
   transform: scale(0.97);
-}
-
-/* Ventanas estrechas (≈320 px): en la cabecera de un aviso, si el nombre de
-   la parada se queda con menos de 100 px, la cifra y los botones bajan a su
-   propia fila en vez de partir el nombre palabra a palabra. */
-.trk-banner .card-head {
-  flex-wrap: wrap;
-}
-
-.trk-banner .card-head-copy {
-  flex: 1 1 100px;
-}
-
-.trk-banner .card-actions {
-  margin-left: auto;
 }
 
 /* Las casillas del panel de Inicio parten su etiqueta en dos renglones antes

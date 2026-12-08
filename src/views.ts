@@ -7,10 +7,7 @@ import {
   type NearbyStop,
   type RouteLeg,
 } from './services/routing'
-import {
-  describeStopsAway,
-  locateBus,
-} from './services/bus-position'
+import { locateBus } from './services/bus-position'
 import {
   currentDayType,
   estimateArrivalsFromSchedule,
@@ -53,11 +50,25 @@ import type {
 } from './types'
 import { renderLegalNotice, renderLegalSettings, renderLegalSheet } from './legal'
 import { igGuide, isIgTab, renderInfographic } from './infographics'
-import { HOLIDAY_SOURCES, holidayOn, holidaysRefreshing, holidaysUpdatedAt } from './services/holidays'
+import { HOLIDAY_SOURCES, holidayOn, holidaysRefreshing, holidaysUpdatedAt, scheduleStateLabel } from './services/holidays'
 import { homeTrafficSummary, renderTrafficCutsSection, trafficCutsInfo, trafficCutsPhase, type AffectedLine } from './traffic-view'
 import { DESIGN } from './design'
-import { AT_STOP_METERS, formatDistance, trackingWindow, type TrackingRow, type TrackingWindow } from './services/bus-geo'
-import { lineFix } from './services/tracking-live'
+import { formatDistance } from './services/bus-geo'
+import {
+  busSlot,
+  capitalize,
+  describePlacement,
+  describeStopsCount,
+  joinStopsCount,
+  matchAfter,
+  stopsAwayOf,
+  trackingRange,
+  trackingRows,
+  progressRows,
+  TRACKING_STOPS_BEFORE,
+  type Placement,
+  type TrackingStopRow,
+} from './services/tracking-sweep'
 import {
   formatInterval,
   isRecommended,
@@ -235,37 +246,54 @@ function skipLabel(job: TrackingJob): string {
  * mirar a la calle equivocada.
  */
 export function trackingStopsAway(job: TrackingJob): number | null {
-  return trackingLive(job)?.window.stopsAway ?? null
+  return trackingLive(job)?.stopsAway ?? null
 }
 
-/** Lo que sabe el panel de Seguir de un aviso: el recorrido y dónde va su autobús. */
+/** «entre X e Y», «llegando a X»…: por dónde viene, para la notificación de la web. */
+export function trackingWhere(job: TrackingJob): string {
+  return trackingLive(job)?.where ?? ''
+}
+
+/**
+ * «a 3 paradas · entre X e Y»: paradas y por dónde viene, para la notificación
+ * de la web. La misma línea que escribe el servicio nativo (`joinStopsCount`).
+ */
+export function trackingSummary(job: TrackingJob): string {
+  const live = trackingLive(job)
+  return live ? joinStopsCount(live.count, live.where) : ''
+}
+
+/** Lo que sabe el panel de Seguir de un aviso: su ventana de paradas y dónde va su autobús. */
 export interface TrackingLiveView {
   direction: LineDirection
   stops: NetworkStop[]
-  window: TrackingWindow
-  /** Autobús seguido, si la fuente lo identifica. */
+  targetIndex: number
+  first: number
+  last: number
+  rows: TrackingStopRow[]
+  /** Colocación del último barrido completo, o `null` si es viejo o no hay. */
+  placement: Placement | null
+  /** Lugar del icono en medias paradas desde la primera fila (ver `busSlot`). */
+  slot: number | null
+  stopsAway: number | null
+  /** «a 3 paradas», «en tu parada»…: lo mismo que la notificación (`describeStopsCount`). */
+  count: string
+  /** «entre X e Y», «llegando a X»…: lo mismo que la notificación. */
+  where: string
   vehicleId: string | null
-  /** Cuándo se obtuvo su posición. */
+  /** Cuándo terminó el barrido que se enseña. */
   fixAt: number | null
+  /** Metros que la fuente da hasta tu parada en ese barrido. */
+  targetMeters: number | null
+  /** Hay un barrido en curso y ya han respondido algunas paradas. */
+  sweeping: boolean
 }
 
-/** Último panel con el autobús situado, por aviso. */
-const lastTrackingWindow = new Map<string, { window: TrackingWindow, fixAt: number | null, vehicleId: string | null }>()
-
-/** Una posición de hace más de esto ya no sitúa al autobús: se dice que se busca. */
+/** Un barrido de hace más de esto ya no sitúa al autobús: se dice que se busca. */
 const TRACKING_FIX_MAX_AGE_MS = 3 * 60_000
 
-/**
- * Seguimiento por POSICIÓN, no por paradas consultadas.
- *
- * El sistema anterior pedía los tiempos de las ocho paradas anteriores a la
- * tuya y deducía por cuál iba el autobús: ocho consultas por vuelta contra una
- * fuente que admite una cada dos segundos, y aun así llegaba tarde. Ahora se
- * identifica el autobús que viene a tu parada (la consulta de tu parada dice
- * cuál es) y se sigue su posición GPS (una consulta por línea), proyectada
- * sobre el recorrido para medir lo que le falta hasta cada parada.
- */
-export function trackingLive(job: TrackingJob): TrackingLiveView | null {
+/** El sentido del aviso, su parada dentro de él y la ventana que se enseña. */
+export function trackingGeometry(job: TrackingJob): { direction: LineDirection, targetIndex: number, first: number, last: number } | null {
   const network = state.network
   if (!network || !job.directionKey) {
     return null
@@ -274,64 +302,69 @@ export function trackingLive(job: TrackingJob): TrackingLiveView | null {
   if (!direction) {
     return null
   }
-  const stops = direction.stops
-  const targetIndex = stops.findIndex((stop) => stop.stopId === job.stopId)
+  const targetIndex = direction.stops.findIndex((stop) => stop.stopId === job.stopId)
   if (targetIndex < 0) {
     return null
   }
+  return { direction, targetIndex, ...trackingRange(direction.stops.length, targetIndex) }
+}
 
-  const arrival = trackingArrival(job)
-  const vehicleId = arrival?.vehicleId ?? null
-  let bus: { lat: number, lon: number } | null = null
-  let fixAt: number | null = null
-
-  if (vehicleId) {
-    const fix = lineFix(job.lineId)
-    const vehicle = fix?.vehicles.find((item) => item.vehicleId === vehicleId)
-    if (fix && vehicle) {
-      bus = vehicle
-      fixAt = fix.at
-    }
-    // La consulta de la parada también trae la posición: vale mientras llega
-    // la primera de la línea, o si la línea deja de publicarlas.
-    if (arrival && typeof arrival.lat === 'number' && typeof arrival.lon === 'number'
-      && (fixAt === null || arrival.observedAt > fixAt)) {
-      bus = { lat: arrival.lat, lon: arrival.lon }
-      fixAt = arrival.observedAt
-    }
+/**
+ * Seguimiento por BARRIDO de paradas, solo con lo que dice la fuente.
+ *
+ * En cada refresco se consultan la parada siguiente a la tuya, la tuya y las
+ * anteriores hasta dar con el autobús (y una más); el servicio nativo lo hace
+ * con la app en segundo plano y la web cuando no hay servicio. Aquí solo se
+ * lee el resultado: dónde está el autobús y qué distancia dio la fuente en
+ * cada parada. Nada se proyecta sobre el mapa ni se calcula con rectas.
+ */
+export function trackingLive(job: TrackingJob): TrackingLiveView | null {
+  const geometry = trackingGeometry(job)
+  if (!geometry) {
+    return null
   }
+  const { direction, targetIndex, first, last } = geometry
+  const stops = direction.stops
 
-  if (fixAt !== null && Date.now() - fixAt > TRACKING_FIX_MAX_AGE_MS) {
-    bus = null
-    fixAt = null
-  }
-
-  // Si no hay posición utilizable, la distancia que da la propia consulta de tu
-  // parada: con ella también se sitúa al autobús sobre el recorrido.
-  const fromSource = arrival && typeof arrival.distanceMeters === 'number' && Date.now() - arrival.observedAt <= TRACKING_FIX_MAX_AGE_MS
-    ? arrival.distanceMeters
+  const sweep = state.trackingSweeps[job.id]?.live ?? null
+  const fresh = sweep !== null && sweep.directionKey === job.directionKey && sweep.targetIndex === targetIndex
+    && Date.now() - sweep.at <= TRACKING_FIX_MAX_AGE_MS
+  const placement = fresh ? sweep.placement : null
+  const head = placement?.matched[targetIndex]
+  const after = fresh && placement && last > targetIndex
+    ? matchAfter(sweep.results[last], placement, head)
     : null
-  let window = trackingWindow(stops, targetIndex, bus, 5, 3, fromSource)
-  if (fixAt === null && fromSource !== null) {
-    fixAt = arrival?.observedAt ?? null
-  }
-
-  // Y si en esta vuelta no hay nada (la consulta se está renovando), se sigue
-  // enseñando lo último bueno durante un rato: las distancias no parpadean.
-  const memo = lastTrackingWindow.get(job.id)
-  if (window.busIndex !== null) {
-    lastTrackingWindow.set(job.id, { window, fixAt, vehicleId })
-  } else if (memo && memo.fixAt !== null && Date.now() - memo.fixAt <= TRACKING_FIX_MAX_AGE_MS) {
-    window = memo.window
-    fixAt = memo.fixAt
-  }
+  // Lo del barrido en curso entra fila a fila según responde cada parada.
+  const progress = state.trackingSweeps[job.id]?.progress ?? {}
+  const rows = progressRows(
+    trackingRows(first, last, targetIndex, placement, after),
+    progress,
+    targetIndex,
+    first,
+    last,
+    job.skip,
+    fresh,
+  )
+  const nameOf = (index: number): string => stops[index]?.stopName ?? stops[index]?.stopId ?? ''
 
   return {
     direction,
     stops,
-    window,
-    vehicleId: vehicleId ?? memo?.vehicleId ?? null,
-    fixAt: window.busIndex !== null ? fixAt : null,
+    targetIndex,
+    first,
+    last,
+    rows,
+    placement,
+    slot: busSlot(placement, first),
+    stopsAway: placement ? stopsAwayOf(placement, targetIndex) : null,
+    count: placement
+      ? describeStopsCount(placement.kind, placement.index === null ? null : targetIndex - placement.index, targetIndex)
+      : '',
+    where: describePlacement(placement, targetIndex, nameOf),
+    vehicleId: placement?.vehicleId ?? null,
+    fixAt: fresh ? sweep.at : null,
+    targetMeters: head && head.distanceMeters !== null ? head.distanceMeters : null,
+    sweeping: Object.keys(progress).length > 0,
   }
 }
 
@@ -789,21 +822,17 @@ function renderHero(): string {
 }
 
 /**
- * Casilla del estado del servicio: horario normal (diario, de lunes a viernes)
- * u horario especial (fin de semana o festivo oficial en Salamanca), que es lo
- * que decide qué horario llevan los autobuses.
+ * Casilla «Horario» de Inicio: «Normal» (de lunes a sábado) o «Especial»
+ * (domingo o festivo oficial en Salamanca). Nada más: ni «laborable», ni
+ * «sábado», ni el nombre del festivo.
  */
 function renderHeroDay(now: Date): string {
-  const holiday = holidayOn(now)
-  const weekday = now.getDay()
-  const kind = holiday ? 'festivo' : weekday === 0 || weekday === 6 ? 'finde' : 'normal'
-  const value = kind === 'normal' ? 'Normal' : 'Especial'
-  const detail = kind === 'festivo' ? 'Festivo' : kind === 'finde' ? 'Fin de semana' : 'Diario'
+  const label = scheduleStateLabel(now, holidayOn(now) !== null)
+  const kind = label === 'Normal' ? 'normal' : 'especial'
   return `
     <button class="hero-stat hero-twin-btn hero-twin-day is-${kind}" type="button" data-action="tab" data-tab="info"
-      aria-label="${esc(`Estado: horario ${value.toLowerCase()} (${detail.toLowerCase()}). Ver horarios`)}"
-      title="${esc(holiday ? holiday.name : '')}">
-      <em>Estado</em><strong>${esc(value)}</strong><span>${esc(detail)}</span>
+      aria-label="${esc(`Horario ${label.toLowerCase()}. Ver horarios`)}">
+      <em>Horario</em><strong>${esc(label)}</strong>
     </button>`
 }
 
@@ -1018,11 +1047,17 @@ function renderFavourites(): string {
 }
 
 /**
- * Un aviso de proximo bus.
+ * Un aviso de proximo bus, abreviado, en Inicio (diseño A, «filas ordenadas»).
  *
- * Lleva el botón de saltar (pasar a seguir al siguiente autobús de la línea) y
- * el de cerrar. Ya no hay pausa: solo puede haber un aviso, y uno en reposo no
- * servía más que para ocupar el hueco.
+ *  1. La línea, la parada (una línea) con el sentido entero debajo, y los
+ *     minutos a la derecha, solos: los botones ya no compiten con ellos.
+ *  2. Pastillas de una línea cada una: «A 2 paradas» (destacada) y la
+ *     distancia que da la fuente. Si no caben juntas, la segunda baja.
+ *  3. Tras una raya fina, «Ver el recorrido» y los botones de saltar (pasar a
+ *     seguir al siguiente autobús) y cerrar, de 44 px.
+ *
+ * Ya no hay pausa: solo puede haber un aviso, y uno en reposo no servía más
+ * que para ocupar el hueco.
  */
 function renderTrackingBanner(tracking: TrackingJob): string {
   const arrival = trackingArrival(tracking)
@@ -1033,38 +1068,58 @@ function renderTrackingBanner(tracking: TrackingJob): string {
     ? `Autobús ${Math.min(tracking.busesSeen + 1, target)} de ${target} · `
     : '')
 
-  // Dónde viene el autobús: lo mismo que dibuja el panel de Seguir (su posición
-  // sobre el recorrido), resumido en una línea.
-  const away = trackingLive(tracking)?.window
-  const where = away && away.stopsAway !== null
-    ? [
-        away.stopsAway === 0 ? 'En tu parada' : describeStopsAway(away.stopsAway).replace(/^a/, 'A'),
-        away.targetMeters !== null && away.stopsAway > 0 ? formatDistance(away.targetMeters) : '',
-      ].filter(Boolean).join(' · ')
+  // A cuántas paradas viene: lo mismo que cuenta el panel de Seguir y que dice
+  // la notificación, sin nombres de parada (eso queda para Seguir).
+  const live = trackingLive(tracking)
+  const placed = live !== null && live.placement !== null && live.placement.kind !== 'unknown'
+  // Sin recuento solo se dice lo que hay si no nombra ninguna parada
+  // («sin salir de cabecera», «ya ha pasado»).
+  const lead = !placed
+    ? ''
+    : live.count || (/^(entre|llegando a) /.test(live.where) ? '' : live.where)
+  const distance = placed && live.targetMeters !== null && live.stopsAway !== 0
+    ? formatDistance(live.targetMeters)
     : ''
+  const pills = [
+    lead ? `<span class="trk-pill is-count">${icon('bus')}${esc(capitalize(lead))}</span>` : '',
+    distance ? `<span class="trk-pill">${esc(distance)}</span>` : '',
+  ].join('')
 
   return `
     <section class="card trk-banner" data-key="tracking-${esc(tracking.id)}">
-      ${renderTrackingHead(tracking, arrival, progress, where)}
-      <button class="trk-banner-more" type="button" data-action="tab" data-tab="seguimiento">
-        ${icon('route')} Ver el recorrido
-      </button>
+      <div class="trk-banner-top">
+        ${lineChip(tracking.lineId, lineColor(tracking.lineId), 'lg')}
+        <div class="trk-banner-copy">
+          <h2 class="card-title">${esc(tracking.stopName)}</h2>
+          <p class="trk-banner-dir">${esc(progress + describeArrival(tracking.stopId, tracking.lineId))}</p>
+        </div>
+        <div class="arrival-eta trk-banner-eta">${
+          arrival ? renderEta(arrival) : '<span class="eta-unit">buscando…</span>'
+        }</div>
+      </div>
+      ${pills ? `<div class="trk-banner-pills">${pills}</div>` : ''}
+      <div class="trk-banner-bar">
+        <button class="trk-banner-more" type="button" data-action="tab" data-tab="seguimiento">
+          ${icon('route')} Ver el recorrido
+        </button>
+        ${renderSkipButton(tracking)}
+        <button class="mini-btn is-danger" type="button" data-action="stop-tracking" data-tracking="${esc(
+          tracking.id,
+        )}" aria-label="Cerrar el seguimiento" title="Cerrar el seguimiento">${icon('close')}</button>
+      </div>
     </section>
   `
 }
 
 /**
- * Cabecera de un aviso: parada, sentido, tiempo que falta y los dos botones.
- *
- * La comparten la tarjeta compacta de Inicio y la completa de Seguir. Inicio es
- * un vistazo —cuánto falta— y no dibuja el recorrido; la pestaña Seguir es donde
- * se va a mirar por dónde viene, y ahí sí.
+ * Cabecera de un aviso en la pestaña Seguir: parada, sentido, tiempo que falta
+ * y los dos botones. Inicio lleva su propia tarjeta abreviada
+ * (`renderTrackingBanner`); Seguir es donde se mira por dónde viene.
  */
 function renderTrackingHead(
   tracking: TrackingJob,
   arrival: Arrival | null,
   progress: string,
-  stopsAway: string,
   /**
    * El subtitulo puede ocupar dos lineas.
    *
@@ -1084,14 +1139,6 @@ function renderTrackingHead(
         <p class="card-sub${wrap ? ' is-wrap' : ''}">${esc(
           progress + describeArrival(tracking.stopId, tracking.lineId),
         )}</p>
-        ${
-          // Por dónde viene va en su propia línea, no pegado al final del
-          // sentido. Como cola de un texto que puede ocupar dos líneas, acababa
-          // colgando solo en una tercera y a media altura: parecía un cartel
-          // suelto en medio de la tarjeta. En su línea se alinea con el título y
-          // el sentido, y cada tarjeta lo lleva en el mismo sitio.
-          stopsAway ? `<span class="stops-away">${icon('bus')}${esc(stopsAway)}</span>` : ''
-        }
       </div>
       <div class="card-actions">
         <div class="arrival-eta">${
@@ -1128,7 +1175,7 @@ function renderTrackingCard(tracking: TrackingJob): string {
   if (!tracking.directionKey || !live) {
     return `
       <section class="card" data-key="tracking-${esc(tracking.id)}">
-        ${renderTrackingHead(tracking, arrival, skipLabel(tracking), '', true)}
+        ${renderTrackingHead(tracking, arrival, skipLabel(tracking), true)}
         <div class="card-body">${notice(
           'info',
           'Por esta parada pasa la línea en los dos sentidos y este aviso no fijó ninguno, así que no se puede saber por dónde viene. Vuelve a crearlo para elegir el sentido.',
@@ -1142,102 +1189,148 @@ function renderTrackingCard(tracking: TrackingJob): string {
     : renderTrackingB(tracking, arrival, live)
 }
 
-/** «pasado», «aquí», «450 m», o «·» si todavía no se sabe dónde va el autobús. */
-function trackingDistanceText(meters: number | null): string {
-  if (meters === null) {
-    return ''
+/** Lo que se escribe a la derecha de cada parada: solo lo que dio la fuente. */
+function trackingRowText(row: TrackingStopRow): string {
+  if (row.state === 'passed') {
+    return 'pasado'
   }
-  if (meters < -AT_STOP_METERS) {
-    return `${formatDistance(-meters)} atrás`
+  const meters = row.meters !== null && row.meters > 0 ? formatDistance(row.meters) : ''
+  if (row.state === 'here') {
+    return meters ? `llegando · ${meters}` : 'llegando'
   }
-  if (Math.abs(meters) <= AT_STOP_METERS) {
-    return 'aquí'
-  }
-  return formatDistance(meters)
+  return meters
 }
 
-/** Pie del panel: de cuándo es la posición, o que se está buscando el autobús. */
+/**
+ * La columna de la derecha de una fila. Cada dato va en su propio elemento con
+ * `data-key` = su texto: si no cambia, el repintado reutiliza el mismo nodo y
+ * no se vuelve a animar; si cambia (o llega por primera vez), es un nodo nuevo
+ * y entra con la animación `trk-val-in`. Mientras no hay ningún dato, una
+ * barra de carga.
+ */
+function trackingRowValues(row: TrackingStopRow): string {
+  if (row.loading) {
+    return '<span class="trk-skel" data-key="skel" aria-hidden="true"></span><span class="trk-skel is-short" data-key="skel-2" aria-hidden="true"></span>'
+  }
+  const text = trackingRowText(row)
+  const eta = trackingRowEta(row)
+  return `${text ? `<span class="trk-val" data-key="v-${esc(text)}">${esc(text)}</span>` : ''}${
+    eta ? `<span class="trk-eta" data-key="e-${esc(eta)}">${esc(eta)}</span>` : ''
+  }`
+}
+
+/** Minutos que la fuente da para el autobús en esa parada; nada si no hay dato o ya pasó. */
+function trackingRowEta(row: TrackingStopRow): string {
+  if (row.state === 'passed' || row.state === 'here' || row.minutes === null) {
+    return ''
+  }
+  return row.minutes < 1 ? '< 1 min' : `${row.minutes} min`
+}
+
+/** Pie del panel: de cuándo es el barrido, o por qué no se sitúa al autobús. */
+/**
+ * Pie del panel: una fila de pastillas breves. «En directo» (o «Actualizando»
+ * mientras responde cada parada), de cuándo es el dato y qué autobús se sigue.
+ * Si no se puede situar al autobús, una nota con el motivo.
+ */
 function trackingFoot(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
-  if (live.fixAt !== null) {
-    return `<p class="trk-foot"><span class="trk-live-dot" aria-hidden="true"></span>Posición en directo · ${esc(
-      formatAge(live.fixAt),
-    )}${live.vehicleId ? ` · autobús #${esc(live.vehicleId)}` : ''}</p>`
+  if (live.fixAt !== null && live.placement && live.placement.kind !== 'unknown') {
+    const status = live.sweeping ? 'Actualizando' : 'En directo'
+    return `
+      <div class="trk-foot" role="status">
+        <span class="trk-foot-pill is-live${live.sweeping ? ' is-sweeping' : ''}" data-key="foot-live">
+          <span class="trk-live-dot" aria-hidden="true"></span>${esc(status)}
+        </span>
+        <span class="trk-foot-pill" data-key="foot-age">${icon('clock')}${esc(formatAge(live.fixAt))}</span>
+        ${live.vehicleId ? `<span class="trk-foot-pill" data-key="foot-bus">${icon('bus')}Bus #${esc(live.vehicleId)}</span>` : ''}
+      </div>
+      <p class="trk-foot-src">Tiempos y distancias de la fuente oficial, parada a parada</p>
+    `
   }
-  const why = !arrival
-    ? 'Esperando el próximo autobús de esta línea.'
-    : !live.vehicleId
-      ? 'La web del operador no dice qué autobús es: solo se conoce el tiempo de llegada.'
-      : 'Buscando la posición del autobús…'
-  return `<p class="trk-foot">${esc(tracking.skip > 0 ? `${why} Sigues al ${tracking.skip + 1}º autobús.` : why)}</p>`
+  const reason = live.placement?.reason ?? null
+  const searching = !(!arrival || reason === 'no-bus' || reason === 'cut')
+  const why = !arrival || reason === 'no-bus'
+    ? 'Sin paso previsto de esta línea en tu parada.'
+    : reason === 'cut'
+      ? 'La fuente no ha respondido a todas las consultas; se vuelve a mirar en el próximo refresco.'
+      : 'Consultando las paradas de la fuente…'
+  const text = tracking.skip > 0 ? `${why} Sigues al ${tracking.skip + 1}º autobús.` : why
+  return `
+    <div class="trk-foot" role="status">
+      <span class="trk-foot-note${searching ? ' is-searching' : ''}">${icon(searching ? 'refresh' : 'info')}<span>${esc(text)}</span></span>
+    </div>
+  `
 }
 
-/** Fila extra cuando el autobús va por detrás de la primera parada del panel. */
+/** Fila de arriba cuando el autobús viene de más atrás de las paradas que se miran. */
 function trackingFarRow(live: TrackingLiveView): string {
-  const first = live.window.rows[0]
-  const busIndex = live.window.busIndex
-  if (busIndex === null || !first || busIndex >= first.index) {
+  if (live.placement?.kind !== 'beyond') {
     return ''
   }
-  const stop = live.stops[busIndex]
-  const target = live.window.rows.find((row) => row.isTarget)
   return `
     <li class="trk-far">
       ${icon('bus')}
-      <span>El autobús va por <strong>${esc(stop?.stopName ?? 'el recorrido')}</strong>${
-        live.window.stopsAway !== null ? `, a ${live.window.stopsAway} paradas` : ''
-      }${target?.meters != null ? ` (${esc(formatDistance(target.meters))})` : ''}</span>
+      <span>El autobús ${
+        live.targetIndex < TRACKING_STOPS_BEFORE
+          ? 'está <strong>sin salir de cabecera</strong>'
+          : `viene de <strong>más lejos de ${TRACKING_STOPS_BEFORE} paradas</strong>`
+      }${
+        live.targetMeters !== null ? ` (${esc(formatDistance(live.targetMeters))} hasta tu parada)` : ''
+      }</span>
     </li>
   `
 }
 
 /* ---- Opción A · Recorrido vertical ---- */
 
+/**
+ * El carril con las paradas de la ventana (hasta 6 antes, la tuya y 1 después).
+ *
+ * El autobús es UN solo elemento flotante (`.trk-bus-float`) que no se repinta
+ * (`data-morph="skip"`): `placeTrackingBuses()` en main.ts lo mueve con un
+ * `transform` hasta la parada a la que está llegando o al punto medio entre las
+ * dos paradas entre las que va, y la transición CSS hace el desplazamiento
+ * suave. Así no parpadea entre barridos ni salta de fila en fila.
+ */
 function renderTrackingA(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
   const towards = live.direction.destination
   const progress = skipLabel(tracking)
-  const sub = `${progress}Hacia ${towards}${live.vehicleId ? ` · bus #${live.vehicleId}` : ''}`
+  const sub = `${progress}Hacia ${towards}${live.where ? ` · ${live.where}` : ''}`
+  const slot = live.slot
+  const lastRow = live.rows.length - 1
+  const far = live.placement?.kind === 'beyond'
 
-  const busIndex = live.window.busIndex
-  const lastRow = live.window.rows.length - 1
-  const farBus = busIndex !== null && live.window.rows.length > 0 && busIndex < live.window.rows[0].index
-  const rows = live.window.rows.map((row, position) => {
+  const rows = live.rows.map((row, position) => {
     const stop = live.stops[row.index]
-    // El carril se parte en dos mitades por fila: lo ya recorrido por el
-    // autobús (hasta donde está) va discontinuo y lo que le queda, continuo.
-    const topDone = busIndex !== null && row.index <= busIndex
-    const bottomDone = busIndex !== null && row.index < busIndex
-    const showTop = position > 0 || farBus
+    // Mitades del carril: lo ya recorrido por el autobús va discontinuo.
+    const topDone = slot !== null && slot >= position * 2
+    const bottomDone = slot !== null && slot >= position * 2 + 1
+    const showTop = position > 0 || far
     const showBottom = position < lastRow
-    const passed = row.meters !== null && row.meters < -AT_STOP_METERS && !row.isBusHere
+    const isTarget = row.index === live.targetIndex
     const classes = [
       'trk-row',
-      passed ? 'is-passed' : '',
-      row.isBusHere ? 'is-bus' : '',
-      row.isTarget ? 'is-target' : '',
+      row.state === 'passed' ? 'is-passed' : '',
+      row.state === 'here' ? 'is-bus' : '',
+      isTarget ? 'is-target' : '',
+      stop && state.stopSync[stop.stopId] === 'loading' ? 'is-fetching' : '',
     ].filter(Boolean).join(' ')
-    const note = row.isTarget
-      ? ' · tu parada'
-      : row.isBusHere
-        ? live.window.busFraction > 0 ? ' · acaba de salir' : ' · aquí está'
-        : ''
-    const distance = trackingDistanceText(row.meters)
+    const note = isTarget ? ' · tu parada' : ''
 
     return `
-      <li class="${classes}">
+      <li class="${classes}" data-key="trk-${esc(row.index)}">
         <span class="trk-rail" aria-hidden="true">${
           showTop ? `<span class="trk-seg is-top${topDone ? ' is-done' : ''}"></span>` : ''
         }${
           showBottom ? `<span class="trk-seg is-bottom${bottomDone ? ' is-done' : ''}"></span>` : ''
-        }${
-          row.isBusHere
-            ? `<span class="trk-bus">${icon('bus')}</span>`
-            : '<span class="trk-dot"></span>'
-        }</span>
-        <span class="trk-name">${esc(stop?.stopName ?? row.stopId)}<span class="trk-note">${esc(note)}</span></span>
-        <span class="trk-dist">${esc(distance)}</span>
+        }<span class="trk-dot"></span></span>
+        <span class="trk-name">${esc(stop?.stopName ?? stop?.stopId ?? '')}<span class="trk-note">${esc(note)}</span></span>
+        <span class="trk-dist${row.loading ? ' is-loading' : ''}">${trackingRowValues(row)}</span>
       </li>
     `
   }).join('')
+
+  const busLabel = live.where ? `El autobús: ${live.where}` : 'Autobús sin situar'
 
   return `
     <section class="card trk-a" data-key="tracking-${esc(tracking.id)}">
@@ -1250,13 +1343,15 @@ function renderTrackingA(tracking: TrackingJob, arrival: Arrival | null, live: T
         <div class="trk-a-eta">${
           arrival
             ? `${renderEta(arrival)}<span class="trk-a-clock">${esc(arrival.estimatedClock)}</span>`
-            : '<span class="eta-unit">buscando…</span>'
+            : '<span class="eta-unit">sin paso</span>'
         }</div>
       </div>
-      <ol class="trk-tl" aria-label="Paradas del recorrido">
+      <ol class="trk-tl" aria-label="Paradas del recorrido" data-bus-slot="${slot === null ? '' : slot}">
+        <li class="trk-bus-lane" data-key="trk-bus" data-morph="skip" aria-hidden="true"><span class="trk-bus trk-bus-float">${icon('bus')}</span></li>
         ${trackingFarRow(live)}
         ${rows}
       </ol>
+      <p class="sr-only" aria-live="polite">${esc(busLabel)}</p>
       ${trackingFoot(tracking, arrival, live)}
       <div class="trk-actions">
         ${renderSkipButton(tracking)}
@@ -1271,53 +1366,41 @@ function renderTrackingA(tracking: TrackingJob, arrival: Arrival | null, live: T
 /* ---- Opción B · Barra de progreso ---- */
 
 function renderTrackingB(tracking: TrackingJob, arrival: Arrival | null, live: TrackingLiveView): string {
-  const { window } = live
-  const target = window.rows.find((row) => row.isTarget)
-  const first = window.rows[0]
-  const span = target && first ? Math.max(1, target.index - first.index) : 1
-
-  // Avance dentro del panel: 0 = primera parada que se ve, 1 = tu parada.
-  let progress = 0
-  if (window.busIndex !== null && first && target) {
-    progress = Math.max(0, Math.min(1, (window.busIndex + window.busFraction - first.index) / span))
-  }
-  const percent = Math.round(progress * 100)
+  const span = Math.max(1, (live.targetIndex - live.first) * 2)
+  const slot = live.slot
+  const percent = slot === null ? 0 : Math.round(Math.max(0, Math.min(1, slot / span)) * 100)
   const minutes = arrival ? liveMinutes(arrival) : null
   const arriving = arrival ? arrival.status === 'arriving' || (minutes ?? 1) <= 0 : false
 
   const facts = [
-    window.targetMeters !== null ? `A ${formatDistance(window.targetMeters)}` : '',
-    window.stopsAway !== null ? `${window.stopsAway} ${window.stopsAway === 1 ? 'parada' : 'paradas'}` : '',
+    live.targetMeters !== null ? `A ${formatDistance(live.targetMeters)}` : '',
+    live.where,
   ].filter(Boolean).join(' · ')
 
-  const dots = first && target
-    ? window.rows
-      .filter((row) => row.index < target.index)
-      .map((row) => `<span class="trk-b-pt" style="left:${((row.index - first.index) / span) * 100}%"></span>`)
-      .join('')
-    : ''
+  const dots = live.rows
+    .filter((row) => row.index < live.targetIndex)
+    .map((row) => `<span class="trk-b-pt" style="left:${(((row.index - live.first) * 2) / span) * 100}%"></span>`)
+    .join('')
 
-  const listRow = (row: TrackingRow): string => {
+  const listRow = (row: TrackingStopRow): string => {
     const stop = live.stops[row.index]
-    const offset = target ? row.index - target.index : 0
-    const passed = row.meters !== null && row.meters < -AT_STOP_METERS && !row.isBusHere
-    const distance = row.isTarget
-      ? [trackingDistanceText(row.meters), minutes !== null ? (arriving ? 'llegando' : `${minutes} min`) : '']
+    const offset = row.index - live.targetIndex
+    const isTarget = offset === 0
+    const text = isTarget
+      ? [trackingRowText(row), minutes !== null ? (arriving ? 'llegando' : `${minutes} min`) : '']
         .filter(Boolean).join(' · ')
-      : row.isBusHere
-        ? 'el bus está aquí'
-        : trackingDistanceText(row.meters)
+      : [trackingRowText(row), trackingRowEta(row)].filter(Boolean).join(' · ')
     return `
-      <li class="trk-b-row${passed ? ' is-passed' : ''}${row.isBusHere ? ' is-bus' : ''}${row.isTarget ? ' is-target' : ''}">
-        <span class="trk-b-n" aria-hidden="true">${row.isTarget ? '●' : offset > 0 ? `+${offset}` : `−${-offset}`}</span>
-        <span class="trk-b-name">${esc(stop?.stopName ?? row.stopId)}</span>
-        <span class="trk-b-dist">${esc(distance)}</span>
+      <li class="trk-b-row${row.state === 'passed' ? ' is-passed' : ''}${row.state === 'here' ? ' is-bus' : ''}${isTarget ? ' is-target' : ''}">
+        <span class="trk-b-n" aria-hidden="true">${isTarget ? '●' : offset > 0 ? `+${offset}` : `−${-offset}`}</span>
+        <span class="trk-b-name">${esc(stop?.stopName ?? stop?.stopId ?? '')}</span>
+        <span class="trk-b-dist">${esc(text)}</span>
       </li>
     `
   }
 
-  const beforeRows = window.rows.filter((row) => !target || row.index <= target.index)
-  const afterRows = window.rows.filter((row) => target && row.index > target.index)
+  const beforeRows = live.rows.filter((row) => row.index <= live.targetIndex)
+  const afterRows = live.rows.filter((row) => row.index > live.targetIndex)
 
   return `
     <section class="trk-b" data-key="tracking-${esc(tracking.id)}">
@@ -1345,7 +1428,7 @@ function renderTrackingB(tracking: TrackingJob, arrival: Arrival | null, live: T
           <span class="trk-b-line"></span>
           <span class="trk-b-fill" style="width:${percent}%"></span>
           ${dots}
-          ${window.busIndex !== null ? `<span class="trk-b-bus" style="left:${percent}%">${icon('bus')}</span>` : ''}
+          ${slot !== null && slot >= 0 ? `<span class="trk-b-bus" style="left:${percent}%">${icon('bus')}</span>` : ''}
           <span class="trk-b-target"></span>
         </div>
       </div>
@@ -4433,6 +4516,9 @@ function renderPickLineSheet(stopId: string, purpose: 'tracking' | 'monitor'): s
         iconName: 'bus',
         value: String(state.draft.skip),
         placeholder: 'Elige',
+        // El tiempo de ahora también en el campo cerrado: se refresca solo
+        // mientras la hoja está abierta (la parada entra en el plan de refresco).
+        hintInValue: true,
         options: [0, 1].map((skip) => ({
           value: String(skip),
           label: `${skip + 1}º autobús disponible`,

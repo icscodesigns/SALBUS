@@ -12,7 +12,8 @@ import {
   getClientHealth,
 } from './services/arrivals'
 import { AT_STOP_MINUTES } from './services/bus-position'
-import { setLineFix } from './services/tracking-live'
+import { placementFrom, rowsFromArrivals, runSweep, TRACKING_STOPS_AFTER, TRACKING_STOPS_BEFORE, type SweepStop } from './services/tracking-sweep'
+import { mergeServiceArrival } from './services/tracking-feed'
 import { loadLineShapes, type LineShape } from './services/traffic-cuts'
 import { loadNetwork, type Network } from './services/network'
 import { checkForUpdate, isNativeAndroid, readInstalledVersion, Updater } from './services/updates'
@@ -119,7 +120,6 @@ import {
 } from './services/refresh-config'
 import {
   describeArrival,
-  describeStopsAway,
   homeNearestStop,
   nearestStopsForView,
   renderApp,
@@ -129,7 +129,8 @@ import {
   toggleScheduleGroup,
   trackingDirectionOptions,
   trackingArrival,
-  trackingStopsAway,
+  trackingGeometry,
+  trackingSummary,
 } from './views'
 
 /* ------------------------------------------------------------------ *
@@ -141,27 +142,34 @@ interface BatteryOptimizationPlugin {
   requestIgnoreBatteryOptimizations(): Promise<void>
 }
 
-/** Lo que el servicio ha visto en una parada anterior durante su barrido. */
-interface RouteStopUpdate {
-  stopId: string
-  /** -1 es "esa parada no publica ahora esa linea", que no es lo mismo que cero. */
+/** Un autobús de la línea visto desde una parada del barrido, tal y como lo manda el servicio. */
+interface RouteStopRow {
+  vehicleId: string
   minutes: number
   arriving: boolean
+  /** Metros hasta esa parada según la fuente; -1 si no lo da. */
+  distance: number
 }
 
 /**
- * Barrido del recorrido, tal y como lo vio el SERVICIO.
+ * Barrido parada a parada de un aviso, tal y como lo hace el SERVICIO.
  *
- * El servicio ya consultaba estas paradas para localizar el autobus y tiraba el
- * dato; la pantalla "Seguir" lo unico que podia hacer era volver a pedirlo, y no
- * lo hace —dos clientes contra una fuente que admite una peticion cada dos
- * segundos es justo lo que la bloquea—, asi que el recorrido salia dibujado con
- * rayas y un solo tiempo. Ahora lo consultado se comparte.
+ * Llega una vez por parada consultada (con `offset`: paradas antes de la del
+ * aviso, 0 la suya, -1 la siguiente) y una última con `done` y la colocación
+ * del autobús, que es la MISMA con la que el servicio escribe la notificación.
+ * Con el servicio vivo la web no consulta ninguna de esas paradas.
  */
 interface RouteUpdate {
   jobId: string
   lineId: string
-  stops: RouteStopUpdate[]
+  /** Primera parada de un barrido nuevo: se empieza de cero. */
+  first?: boolean
+  offset?: number
+  stopId?: string
+  status?: 'ok' | 'empty' | 'throttled' | 'error'
+  rows?: RouteStopRow[]
+  done?: boolean
+  placement?: { kind: 'at' | 'between' | 'beyond' | 'unknown', offset: number | null }
   at: number
 }
 
@@ -240,6 +248,11 @@ interface TrackingJobPayload {
   busesSeen: number
   /** Paradas anteriores del recorrido, de la mas cercana a la mas lejana. */
   routeStops: string[]
+  /** Sus nombres, en el mismo orden. */
+  routeNames: string[]
+  /** Parada siguiente a la del aviso (vacía si es la última). */
+  nextStopId: string
+  nextStopName: string
   /**
    * Sentido elegido. El servicio no lo usa: lo devuelve tal cual si el aviso se
    * renueva desde "Siguiente bus", para no tener que volver a preguntarlo.
@@ -574,7 +587,6 @@ function failBoot(message: string): void {
 }
 
 async function bootstrap(): Promise<void> {
-  const splashStartedAt = Date.now()
 
   // Red de seguridad: pase lo que pase con la carga (una consulta colgada, un
   // WebView sin fotogramas), la pantalla de carga se retira sola.
@@ -626,8 +638,17 @@ async function bootstrap(): Promise<void> {
 
   // La animación termina a 1,16 s y se deja ver completa casi 0,3 s más; nunca
   // se retira antes, aunque la app ya esté lista.
-  const elapsed = Date.now() - splashStartedAt
-  window.setTimeout(() => dismissSplash(), Math.max(0, SPLASH_MS - elapsed))
+  // Se cuenta desde que la animación empezó de verdad (`__splashGo`, en
+  // index.html), no desde que arrancó el script.
+  const dismissWhenShown = (): void => {
+    const go = (window as Window & { __splashGo?: number }).__splashGo
+    if (typeof go !== 'number') {
+      window.setTimeout(dismissWhenShown, 50)
+      return
+    }
+    window.setTimeout(() => dismissSplash(), Math.max(0, SPLASH_MS - (performance.now() - go)))
+  }
+  dismissWhenShown()
 
   render()
 
@@ -661,7 +682,7 @@ async function bootstrap(): Promise<void> {
     void syncRouteWatch()
     // Autobuses en directo: se paran al ocultar la app y vuelven al mostrarla.
     syncLiveBuses()
-    syncTrackingLive()
+    syncTrackingSweeps()
 
     if (document.visibilityState !== 'visible') {
       // No hay nada mas que parar: el aviso tiene que seguir vivo justamente
@@ -1386,6 +1407,12 @@ function buildRefreshPlan(): RefreshEntry[] {
   }
 
   // 3. Lo que se esta mirando en pantalla.
+  // La hoja «Avisarme del próximo bus» enseña cuánto le falta a cada autobús:
+  // mientras está abierta, su parada se mantiene al día.
+  if (state.sheet?.kind === 'pick-line' && state.sheet.purpose === 'tracking') {
+    add(state.sheet.stopId, FRESHNESS.focused, 'high')
+  }
+
   if (state.tab === 'buscar' && state.search.selectedStopId) {
     add(state.search.selectedStopId, FRESHNESS.focused, 'high')
   }
@@ -1896,7 +1923,9 @@ async function syncTrackingService(): Promise<void> {
         // Paradas anteriores del recorrido, de la más cercana a la más lejana.
         // El servicio las recorre en ese orden y para en la primera que tenga
         // el autobús encima: la más cercana que lo tenga es donde está.
-        routeStops: trackingRouteStops(job),
+        // Hasta 6 anteriores (de la más cercana a la más lejana), con nombres
+        // para el texto de la notificación, y la siguiente a la del aviso.
+        ...trackingRouteStops(job),
         directionKey: job.directionKey ?? '',
         skip: job.skip,
       })),
@@ -1948,10 +1977,20 @@ async function syncTrackingService(): Promise<void> {
  * recorrerla. Vacía cuando el aviso no tiene sentido resuelto, y entonces el
  * servicio se limita a contar minutos, como siempre.
  */
-function trackingRouteStops(_job: TrackingJob): string[] {
-  // Rastreo por paradas desactivado: el servicio nativo se limita a contar
-  // minutos y la posición del autobús la sigue la app (`pollTrackingLive`).
-  return []
+function trackingRouteStops(job: TrackingJob): { routeStops: string[], routeNames: string[], nextStopId: string, nextStopName: string } {
+  const geometry = trackingGeometry(job)
+  if (!geometry) {
+    return { routeStops: [], routeNames: [], nextStopId: '', nextStopName: '' }
+  }
+  const { direction, targetIndex } = geometry
+  const before = direction.stops.slice(Math.max(0, targetIndex - TRACKING_STOPS_BEFORE), targetIndex).reverse()
+  const next = TRACKING_STOPS_AFTER > 0 ? direction.stops[targetIndex + 1] : undefined
+  return {
+    routeStops: before.map((stop) => stop.stopId),
+    routeNames: before.map((stop) => stop.stopName),
+    nextStopId: next?.stopId ?? '',
+    nextStopName: next?.stopName ?? '',
+  }
 }
 
 /**
@@ -2120,6 +2159,7 @@ async function renewTracking(renewed: RenewedJob, sync = true): Promise<void> {
     // (el servicio ya lo ha hecho por su lado al renovar).
     for (const other of state.trackings) {
       delete state.trackingStopsAway[other.id]
+      delete state.trackingSweeps[other.id]
       await cancelNotification(notificationId(other.id))
     }
     job = newTrackingJob(renewed.stopId, renewed.lineId, renewed.directionKey ?? undefined)
@@ -2158,6 +2198,7 @@ async function removeTracking(id: string, notify = true): Promise<void> {
 
   state.trackings = state.trackings.filter((item) => item.id !== id)
   delete state.trackingStopsAway[id]
+  delete state.trackingSweeps[id]
   persistTrackings()
 
   await cancelNotification(notificationId(id))
@@ -2201,6 +2242,7 @@ async function skipTracking(id: string): Promise<void> {
   job.warnedAt3 = false
   // El recuento de paradas era del autobús que se seguía.
   delete state.trackingStopsAway[id]
+  delete state.trackingSweeps[id]
 
   if (trackingServiceActive) {
     // El servicio es quien lleva la cuenta: se le pide a él que salte y se
@@ -2241,6 +2283,7 @@ async function applyStoppedTrackings(): Promise<boolean> {
       state.trackings = state.trackings.filter((job) => !status.stopped.includes(job.id))
       for (const job of removed) {
         delete state.trackingStopsAway[job.id]
+        delete state.trackingSweeps[job.id]
       }
       persistTrackings()
       changed = true
@@ -2285,6 +2328,7 @@ async function applyFinishedTrackings(): Promise<boolean> {
 
     state.trackings = state.trackings.filter((item) => item.id !== id)
     delete state.trackingStopsAway[id]
+    delete state.trackingSweeps[id]
     persistTrackings()
     await cancelNotification(notificationId(id))
     changed = true
@@ -2359,53 +2403,9 @@ async function restoreTrackingService(): Promise<void> {
   try {
     await BusTracking.addListener('arrivalUpdate', (update) => {
       // El servicio sigue consultando en segundo plano; sus datos se integran en
-      // la misma cache que usa la interfaz.
-      const existing = state.feeds[update.stopId]
-      const arrival = {
-        stopId: update.stopId,
-        lineId: update.lineId,
-        minutesUntil: Math.max(0, update.minutes),
-        status: update.arriving ? ('arriving' as const) : ('scheduled' as const),
-        estimatedClock: new Date(update.at + update.minutes * 60_000).toLocaleTimeString('es-ES', {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-        observedAt: update.at,
-      }
-
-      // Los de detrás también: son los que enseña un aviso que sigue al 2º (o
-      // al 3º tras saltar). Un servicio antiguo solo manda el de detrás.
-      const behind = Array.isArray(update.line) && update.line.length > 0
-        ? update.line.slice(1)
-        : typeof update.nextMinutes === 'number'
-          ? [{ minutes: update.nextMinutes, arriving: update.nextArriving === true }]
-          : []
-      const next = update.minutes >= 0
-        ? behind
-            .filter((item) => item.minutes >= 0)
-            .map((item) => ({
-              ...arrival,
-              minutesUntil: item.minutes,
-              status: item.arriving ? ('arriving' as const) : ('scheduled' as const),
-              estimatedClock: new Date(update.at + item.minutes * 60_000).toLocaleTimeString('es-ES', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            }))
-        : []
-
-      state.feeds[update.stopId] = {
-        stopId: update.stopId,
-        stopName: existing?.stopName ?? null,
-        status: update.status,
-        arrivals: [
-          arrival,
-          ...next,
-          ...(existing?.arrivals ?? []).filter((item) => item.lineId !== update.lineId),
-        ],
-        fetchedAt: update.at,
-        message: null,
-      }
+      // la misma cache que usa la interfaz. Sin paso previsto (-1) la línea se
+      // quita de la parada: nunca se convierte en una llegada a 0 minutos.
+      state.feeds[update.stopId] = mergeServiceArrival(state.feeds[update.stopId], update)
 
       // El servicio es quien cuenta los autobuses mientras vive: la web se limita
       // a copiar su cuenta para que la pantalla diga lo mismo que la notificación.
@@ -2436,48 +2436,57 @@ async function restoreTrackingService(): Promise<void> {
       render()
     })
 
-    // Las paradas anteriores, con lo que el servicio vio en cada una. Entran en
-    // la MISMA cache que todo lo demás (`state.feeds`), así que el recorrido se
-    // dibuja con el código de siempre y sin pedir una sola consulta más.
+    // El barrido del servicio, parada a parada. Se guarda aparte del resto de
+    // llegadas: el panel de Seguir dibuja SIEMPRE el último barrido completo, y
+    // el que está en curso solo lo sustituye al terminar (sin parpadeos).
     await BusTracking.addListener('routeUpdate', (update) => {
-      for (const stop of update.stops ?? []) {
-        if (!stop?.stopId) {
-          continue
-        }
+      const job = trackingById(update.jobId)
+      const geometry = job ? trackingGeometry(job) : null
+      if (!job || !geometry || !job.directionKey) {
+        return
+      }
+      const { direction, targetIndex } = geometry
+      const sweep = state.trackingSweeps[job.id] ?? { live: null, progress: {} }
+      state.trackingSweeps[job.id] = sweep
+      if (update.first) {
+        sweep.progress = {}
+      }
 
-        const existing = state.feeds[stop.stopId]
-        // Sin esa línea en esa parada el dato no es un hueco: es un "por aquí no
-        // viene", y se guarda como tal (lista sin esa línea) para que la pantalla
-        // pueda distinguirlo de "todavía no se ha mirado".
-        const others = (existing?.arrivals ?? []).filter((item) => item.lineId !== update.lineId)
-
-        state.feeds[stop.stopId] = {
-          stopId: stop.stopId,
-          stopName: existing?.stopName ?? null,
-          status: 'ok',
-          arrivals:
-            stop.minutes >= 0
-              ? [
-                  {
-                    stopId: stop.stopId,
-                    lineId: update.lineId,
-                    minutesUntil: Math.max(0, stop.minutes),
-                    status: stop.arriving ? ('arriving' as const) : ('scheduled' as const),
-                    estimatedClock: new Date(update.at + stop.minutes * 60_000).toLocaleTimeString(
-                      'es-ES',
-                      { hour: '2-digit', minute: '2-digit' },
-                    ),
-                    observedAt: update.at,
-                  },
-                  ...others,
-                ]
-              : others,
-          fetchedAt: update.at,
-          message: null,
+      if (typeof update.offset === 'number' && update.status) {
+        const index = targetIndex - update.offset
+        if (direction.stops[index]?.stopId === update.stopId) {
+          sweep.progress[index] = {
+            status: update.status,
+            rows: (update.rows ?? []).map((row) => ({
+              vehicleId: row.vehicleId ? String(row.vehicleId) : null,
+              minutes: row.minutes,
+              arriving: row.arriving,
+              distanceMeters: typeof row.distance === 'number' && row.distance !== -1 ? row.distance : null,
+            })),
+          }
+          // Cada parada se enseña en cuanto responde (progressRows en views.ts).
+          if (!update.done) {
+            render()
+          }
         }
       }
 
-      render()
+      if (update.done && update.placement) {
+        const placement = placementFrom(sweep.progress, direction.stops.length, targetIndex, job.skip, update.placement)
+        // Un barrido cortado por la fuente no borra el último bueno: el icono
+        // no parpadea y lo viejo caduca solo a los 3 minutos.
+        if (!(placement.kind === 'unknown' && placement.reason === 'cut' && sweep.live)) {
+          sweep.live = {
+            directionKey: job.directionKey,
+            targetIndex,
+            results: sweep.progress,
+            placement,
+            at: update.at,
+          }
+        }
+        sweep.progress = {}
+        render()
+      }
     })
 
     // Por donde va el barrido, mientras ocurre. Es lo que enciende el punto
@@ -2659,7 +2668,9 @@ function evaluateTrackingJob(job: TrackingJob, feed: StopFeed): void {
       arriving: followed !== null && (followed.status === 'arriving' || (followedMinutes ?? 1) <= 0),
       updatedAt: new Date(feed.fetchedAt),
       stale: feed.status === 'throttled',
-      stopsAway: describeStopsAway(trackingStopsAway(job)),
+      // A cuántas paradas y por dónde viene: la misma línea que escribe el
+      // servicio nativo y que resume la tarjeta de Inicio.
+      stopsAway: trackingSummary(job),
       distanceMeters: followed?.distanceMeters,
       speedKmh: followed?.speedKmh,
     })
@@ -3187,60 +3198,162 @@ function paint(): void {
   // Solo hace algo cuando la pestaña experimental está abierta; en cualquier
   // otra pantalla se limita a soltar el mapa si quedaba alguno.
   syncMapsMap()
-  syncTrackingLive()
+  syncTrackingSweeps()
+  placeTrackingBuses()
   applyPendingScroll()
 }
 
-/* ---- Seguimiento por posición ---- *
+/* ---- Seguimiento por barrido de paradas ---- *
  *
- * Con un aviso activo y la app a la vista (Inicio o Seguir), se pide la
- * posición de los autobuses de su línea cada «Autobús seguido» de Ajustes ›
- * Frecuencias. El panel identifica entre ellos el que viene a tu parada.
+ * Sin servicio nativo (navegador, o mientras el servicio no está vivo) el
+ * barrido lo hace la web, con la MISMA lógica que el servicio
+ * (`services/tracking-sweep.ts`): la parada siguiente a la del aviso, la del
+ * aviso y las anteriores hasta encontrar al autobús y una más, una consulta por
+ * segundo. Solo con la app a la vista en Inicio o Seguir; se repite cada
+ * «Autobús seguido» de Ajustes › Frecuencias.
  */
-let trackingLiveLines = ''
-let trackingLiveTimer: number | null = null
+let sweepLoopRunning = false
+let sweepTimer: number | null = null
 
-function trackingLiveWanted(): string {
-  if (document.visibilityState !== 'visible' || (state.tab !== 'seguimiento' && state.tab !== 'inicio')) {
-    return ''
+function trackingSweepWanted(): TrackingJob[] {
+  if (isNative() && trackingServiceActive) {
+    return []
   }
-  const lines = new Set(state.trackings.filter((job) => job.active && job.directionKey).map((job) => job.lineId))
-  return Array.from(lines).sort().join(',')
+  if (document.visibilityState !== 'visible' || (state.tab !== 'seguimiento' && state.tab !== 'inicio')) {
+    return []
+  }
+  return state.trackings.filter((job) => job.active && job.directionKey)
 }
 
-function syncTrackingLive(): void {
-  const lines = trackingLiveWanted()
-  if (lines === trackingLiveLines) {
+function syncTrackingSweeps(): void {
+  if (sweepLoopRunning || sweepTimer !== null || trackingSweepWanted().length === 0) {
     return
   }
-  trackingLiveLines = lines
-  if (trackingLiveTimer !== null) {
-    window.clearTimeout(trackingLiveTimer)
-    trackingLiveTimer = null
-  }
-  if (lines) {
-    void pollTrackingLive(lines)
+  void runTrackingSweeps()
+}
+
+async function runTrackingSweeps(): Promise<void> {
+  sweepLoopRunning = true
+  try {
+    for (const job of trackingSweepWanted()) {
+      await sweepTracking(job)
+    }
+  } catch (error) {
+    log('warn', 'seguimiento', `Barrido de paradas interrumpido: ${errorMessage(error)}`)
+  } finally {
+    sweepLoopRunning = false
+    sweepTimer = window.setTimeout(() => {
+      sweepTimer = null
+      syncTrackingSweeps()
+    }, refreshIntervalMs('trackingBuses'))
   }
 }
 
-async function pollTrackingLive(lines: string): Promise<void> {
-  trackingLiveTimer = null
-  for (const lineId of lines.split(',')) {
-    try {
-      const vehicles = await fetchVehiclePositions(lineId, refreshIntervalMs('trackingBuses'))
-      setLineFix(lineId, vehicles)
-    } catch (error) {
-      log('warn', 'seguimiento', `Sin posiciones de la línea ${lineId}: ${errorMessage(error)}`)
+/** Un barrido completo de un aviso, hecho desde la web. */
+async function sweepTracking(job: TrackingJob): Promise<void> {
+  const geometry = trackingGeometry(job)
+  if (!geometry || !job.directionKey) {
+    return
+  }
+  const { direction, targetIndex } = geometry
+  const directionKey = job.directionKey
+  const sweep = state.trackingSweeps[job.id] ?? { live: null, progress: {} }
+  sweep.progress = {}
+  state.trackingSweeps[job.id] = sweep
+
+  const { located } = await runSweep({
+    stopCount: direction.stops.length,
+    targetIndex,
+    skip: job.skip,
+    shouldStop: () => !trackingById(job.id)?.active || trackingSweepWanted().length === 0,
+    fetchStop: async (index): Promise<SweepStop> => {
+      const stopId = direction.stops[index].stopId
+      state.stopSync[stopId] = 'loading'
+      render()
+      try {
+        const feed = await fetchStopArrivals(stopId, { maxAgeMs: 0, priority: 'high' })
+        applyFeed(feed)
+        return {
+          status: feed.status === 'ok' && feed.fetchedAt < Date.now() - 30_000 ? 'throttled' : feed.status,
+          rows: feed.status === 'ok' ? rowsFromArrivals(feed.arrivals, job.lineId) : [],
+        }
+      } catch {
+        return { status: 'error', rows: [] }
+      } finally {
+        delete state.stopSync[stopId]
+      }
+    },
+    onStop: (index, stop) => {
+      sweep.progress[index] = stop
+      // Cada parada se enseña en cuanto responde (progressRows en views.ts).
+      render()
+    },
+  })
+
+  if (located.placement.reason === 'pending' || (located.placement.reason === 'cut' && sweep.live)) {
+    // Cortado (cerrar el aviso, cambiar de pestaña, un 429 o un fallo de red):
+    // se queda el último barrido completo, que caduca solo a los 3 minutos.
+    sweep.progress = {}
+    return
+  }
+  sweep.live = { directionKey, targetIndex, results: sweep.progress, placement: located.placement, at: Date.now() }
+  sweep.progress = {}
+  render()
+}
+
+/**
+ * Coloca el icono del autobús de cada panel de Seguir: en la parada a la que
+ * está llegando o en el punto medio entre las dos entre las que va. Se mide
+ * sobre el DOM ya pintado (las filas cambian de alto con nombres largos o
+ * pantallas estrechas) y se mueve con `transform`, que la transición de CSS
+ * convierte en un desplazamiento suave.
+ */
+window.addEventListener('resize', () => placeTrackingBuses())
+
+function placeTrackingBuses(): void {
+  for (const list of Array.from(document.querySelectorAll<HTMLElement>('.trk-tl'))) {
+    const bus = list.querySelector<HTMLElement>('.trk-bus-float')
+    if (!bus) {
+      continue
+    }
+    const raw = list.dataset.busSlot ?? ''
+    const slot = raw === '' ? null : Number(raw)
+    const dots = Array.from(list.querySelectorAll<HTMLElement>('.trk-row .trk-dot'))
+    if (slot === null || !Number.isFinite(slot) || dots.length === 0) {
+      bus.classList.remove('is-shown')
+      continue
+    }
+    const listBox = list.getBoundingClientRect()
+    const centerOf = (element: Element): { x: number, y: number } => {
+      const box = element.getBoundingClientRect()
+      return { x: box.left + box.width / 2 - listBox.left, y: box.top + box.height / 2 - listBox.top }
+    }
+    const centers = dots.map(centerOf)
+    let point: { x: number, y: number }
+    if (slot < 0) {
+      // Viene de más atrás: encima de la primera parada, a media fila.
+      const far = list.querySelector('.trk-far')
+      const gap = centers.length > 1 ? centers[1].y - centers[0].y : 40
+      point = far ? { x: centers[0].x, y: centerOf(far).y } : { x: centers[0].x, y: centers[0].y - gap / 2 }
+    } else if (slot % 2 === 0) {
+      point = centers[Math.min(centers.length - 1, slot / 2)]
+    } else {
+      const above = centers[Math.min(centers.length - 1, (slot - 1) / 2)]
+      const below = centers[Math.min(centers.length - 1, (slot + 1) / 2)]
+      point = { x: above.x, y: (above.y + below.y) / 2 }
+    }
+    const transform = `translate(${Math.round(point.x)}px, ${Math.round(point.y)}px) translate(-50%, -50%)`
+    if (!bus.classList.contains('is-shown')) {
+      // Primera vez: aparece en su sitio, sin venir volando desde arriba.
+      bus.classList.add('is-instant')
+      bus.style.transform = transform
+      void bus.offsetWidth
+      bus.classList.remove('is-instant')
+      bus.classList.add('is-shown')
+    } else if (bus.style.transform !== transform) {
+      bus.style.transform = transform
     }
   }
-  // Mientras tanto se pudo cerrar el aviso, cambiar de pestaña u ocultar la app.
-  if (lines !== trackingLiveLines) {
-    return
-  }
-  render()
-  trackingLiveTimer = window.setTimeout(() => {
-    void pollTrackingLive(lines)
-  }, refreshIntervalMs('trackingBuses'))
 }
 
 /**

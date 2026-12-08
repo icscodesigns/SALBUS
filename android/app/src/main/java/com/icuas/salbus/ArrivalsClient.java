@@ -102,17 +102,24 @@ final class ArrivalsClient {
         final int distanceMeters;
         /** Velocidad del autobús en km/h; -1 si no se sabe. */
         final int speedKmh;
+        /** Numero de vehiculo que da la fuente; vacio si no lo da. */
+        final String vehicleId;
 
         Arrival(String lineId, int minutes, boolean arriving) {
-            this(lineId, minutes, arriving, -1, -1);
+            this(lineId, minutes, arriving, -1, -1, "");
         }
 
         Arrival(String lineId, int minutes, boolean arriving, int distanceMeters, int speedKmh) {
+            this(lineId, minutes, arriving, distanceMeters, speedKmh, "");
+        }
+
+        Arrival(String lineId, int minutes, boolean arriving, int distanceMeters, int speedKmh, String vehicleId) {
             this.lineId = lineId;
             this.minutes = minutes;
             this.arriving = arriving;
             this.distanceMeters = distanceMeters;
             this.speedKmh = speedKmh;
+            this.vehicleId = vehicleId == null ? "" : vehicleId;
         }
     }
 
@@ -322,7 +329,8 @@ final class ArrivalsClient {
 
             int minutes = (int) Math.max(0, Math.round((expectedAt - observedAt) / 60000.0));
 
-            String vehicle = row.optString("vehicleId", "");
+            String vehicleId = row.optString("vehicleId", "").trim();
+            String vehicle = vehicleId;
             if (vehicle.isEmpty()) {
                 vehicle = row.optString("directionName", "");
             }
@@ -334,7 +342,7 @@ final class ArrivalsClient {
             boolean arriving = minutes <= 0
                 || (distance >= 0 && distance <= ARRIVING_DISTANCE_METERS && minutes <= ARRIVING_MAX_MINUTES);
 
-            result.arrivals.add(new Arrival(lineId, minutes, arriving, distance, speedToKmh(row.opt("speed"))));
+            result.arrivals.add(new Arrival(lineId, minutes, arriving, distance, speedToKmh(row.opt("speed")), vehicleId));
         }
 
         if (result.arrivals.isEmpty()) {
@@ -378,10 +386,18 @@ final class ArrivalsClient {
             return -1;
         }
 
+        // La fuente da la distancia en NEGATIVO cuando el autobus ya ha pasado
+        // la parada y aun lo lista (medido en vivo: "-106"). Se conserva el
+        // signo: el barrido lo necesita para saber que esa parada ya quedo atras.
+        // Lo que ensena distancias (formatDistance) ya calla con negativos.
         StringBuilder digits = new StringBuilder();
+        boolean negative = false;
         for (int index = 0; index < value.length(); index += 1) {
             char character = value.charAt(index);
             if (character >= '0' && character <= '9') {
+                if (digits.length() == 0 && index > 0 && value.charAt(index - 1) == '-') {
+                    negative = true;
+                }
                 digits.append(character);
             } else if (digits.length() > 0) {
                 break;
@@ -393,7 +409,8 @@ final class ArrivalsClient {
         }
 
         try {
-            return Integer.parseInt(digits.toString());
+            int meters = Integer.parseInt(digits.toString());
+            return negative ? -meters : meters;
         } catch (NumberFormatException error) {
             return -1;
         }

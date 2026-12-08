@@ -6,6 +6,7 @@ import type { IgTab } from './infographics'
 import type { ReleaseInfo } from './services/release-parser'
 import type { GeoPoint, PlanOutcome } from './services/routing'
 import type { ScheduleDataset, ServiceDayType, StopFeed } from './types'
+import type { TrackingSweepState } from './services/tracking-sweep'
 
 /** Version con la que se COMPILO este bundle. Sale de package.json via Vite. */
 export const APP_VERSION = `v${__APP_VERSION__}`
@@ -471,6 +472,11 @@ export interface AppState {
    * No se guarda en disco: una posicion de hace horas no es una posicion.
    */
   trackingStopsAway: Record<string, { stopsAway: number, at: number }>
+  /**
+   * Barrido parada a parada de cada aviso (pestaña Seguir): lo hace el servicio
+   * nativo o, sin él, la web. Solo en memoria.
+   */
+  trackingSweeps: Record<string, TrackingSweepState>
   monitors: MonitorJob[]
   monitorPasses: MonitorPasses
   monitorRuntime: Record<string, MonitorRuntime>
@@ -866,6 +872,7 @@ export const state: AppState = {
   // busesSeen no existia en versiones anteriores: un aviso guardado sin el empieza a contar de cero.
   trackings: readTrackings(),
   trackingStopsAway: {},
+  trackingSweeps: {},
   // Con la puntualidad apagada no se carga ningún control: así ni la web ni el
   // servicio nativo (que recibe la lista vacía) miden nada. Lo guardado en disco
   // se queda donde estaba, porque nada vuelve a escribir esa clave.

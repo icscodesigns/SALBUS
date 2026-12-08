@@ -182,6 +182,11 @@ export function parseStopFeed(stopId: string, body: string, observedAt: number =
     // sentido: un campo ausente es "no se sabe", nunca un cero inventado.
     if (distanceMeters !== null && distanceMeters >= 0) {
       arrival.distanceMeters = distanceMeters
+    } else if (distanceMeters !== null && distanceMeters < 0) {
+      // Distancia NEGATIVA: la fuente sigue listando un autobús que ya ha
+      // pasado la parada. No es una distancia que enseñar, pero el seguimiento
+      // la necesita para saber que esa parada ya la ha dejado atrás.
+      arrival.pastStopMeters = -distanceMeters
     }
     const delayMinutes = resolveDelayMinutes(realAt, aimedAt, row.delay)
     if (delayMinutes !== null) {

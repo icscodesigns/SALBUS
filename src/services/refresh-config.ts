@@ -69,7 +69,7 @@ export const REFRESH_DEFINITIONS: RefreshDefinition[] = [
   {
     id: 'trackingBuses',
     label: 'Autobús seguido',
-    description: 'Cada cuánto se actualiza la posición del autobús en el panel de seguimiento.',
+    description: 'Cada cuánto se repite el barrido parada a parada del panel de seguimiento (sin el servicio de Android).',
     recommended: 15 * S,
     options: [5 * S, 10 * S, 15 * S, 20 * S, 30 * S, 60 * S],
   },
